@@ -41,8 +41,14 @@ int tmsCheckUpdate()
 		if(tmsTotleTime == TMSMAXTIME)
 		{
 			tmsTotleTime -= TMSPLAYONCETIME;
-			sprintf(tips, "New app found, update in %d seconds", tmsTotleTime);
-			AppPlayTip(tips);
+
+			int ret = PlayMP3FileFromDir("/ext/tts5", "aplikasi_ditemukan");
+			MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret);
+			if (ret < 0) {
+				sprintf(tips, "New app found, update in %d seconds", tmsTotleTime);
+				AppPlayTip(tips);
+			}
+		
 		}
 		else
 		{
@@ -52,8 +58,12 @@ int tmsCheckUpdate()
 			}
 			if(tmsTotleTime%10 == 0)
 			{
+				int ret = PlayMP3FileFromDir("/ext/tts5", "waktu_update");
+				MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret);
+				if (ret < 0) {	
 				sprintf(tips, "%d Seconds to update", tmsTotleTime);
 				AppPlayTip(tips);
+				}
 			}
 		}
 		tmsRestTimer();
@@ -77,8 +87,14 @@ int checkAppUpdate(){
 				break;
 		}
 
-		ret = WriteFile_Api(SAVE_UPDATE_FILE_NAME, updateAppName, 0, strlen(updateAppName));
-		AppPlayTip("start updating");
+		// ret = WriteFile_Api(SAVE_UPDATE_FILE_NAME, updateAppName, 0, strlen(updateAppName));
+		// AppPlayTip("start updating");
+		int ret2 = PlayMP3FileFromDir("/ext/tts5", "memulai_pembaruan");
+		MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+		if (ret2 < 0) {
+			MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+			AppPlayTip("Start Updating");
+		}
 		ret = tmsUpdateFile_lib(TMS_FLAG_APP, updateAppName, NULL);
 		MAINLOG_L1("tmsUpdateFile_lib = %d, file name = %s", ret, updateAppName);
 		MAINLOG_L1("tmsUpdateFile_lib = %d, file name = %s", TMS_FLAG_APP, updateAppName);
@@ -103,72 +119,72 @@ int get_tms_download_flag(){
 	return tms_download_flag;
 }
 
-void safeRemoveDir(const char *path) {
-    int ret;
-
-    ret = fileGetFileListCB_lib((char *)path, NULL, NULL);
-
-    if (ret < 0) {
-        MAINLOG_L1("[safeRemoveDir] Skip, directory not exist or empty: %s", path);
-        return;
-    }
-
-    MAINLOG_L1("[safeRemoveDir] Cleaning directory: %s", path);
-    removeDirWithContent(path);
-}
-
-
 void TMSThread(void)
 {
-    int ret;
-    long long tick1, tick2;
+	int ret;
+	long long tick1, tick2;
 
-    while (1) {
-        while (tms_download_flag == 0) {
-            MAINLOG_L1("[TMSThread] No TMS task yet...");
-            Delay_Api(1000);
-        }
-        MAINLOG_L1("[TMSThread] Start TMS download task...");
+	while (1) {
+		while (tms_download_flag == 0) {
+			MAINLOG_L1("no tms task yet");
+			Delay_Api(1000);
+		}
 
-        DelFile_Api(TMS_DOWN_FILE);
-        MAINLOG_L1("[TMSThread] DelFile_Api(%s) ret=%d", TMS_DOWN_FILE, ret);
+		DelFile_Api(TMS_DOWN_FILE);
+		// fileRmdirAndContent_lib("/ext/images");
+		// fileRmdirAndContent_lib("/ext/hindi");
+		// fileRmdirAndContent_lib("/ext/myfile");
 
-        MAINLOG_L1("[TMSThread] Cleaning old directories...");
-        // removeDirWithContent("/ext/images");
-        // removeDirWithContent("/ext/hindi");
-        // removeDirWithContent("/ext/q161pro");
+		tick1 = sysGetTicks_lib(); //ms
+//		ret = httpDownload("https://support-f.vanstone.com.cn/resource/r_f318b0f7833e440cb81342a66a0cca32/English.zip", METHOD_GET, TMS_DOWN_FILE);
+//		ret = httpDownload("https://demo1.ezetap.com/portal/device/firmware/download/ff3a2d4e-f2f0-4af2-83ac-6f396df90e0d", METHOD_GET, TMS_DOWN_FILE);
+		ret = httpDownload("http://cool.uruz.id/q161pro.zip", METHOD_GET, TMS_DOWN_FILE);
 
-        // Mulai download file baru
-        tick1 = sysGetTicks_lib();
-        MAINLOG_L1("[TMSThread] Downloading new package...");
+		MAINLOG_L1("Q161Pro: httpDownload ret:%d  downFile.zip size = %d  tick time:%lld", ret, GetFileSize_Api(TMS_DOWN_FILE), sysGetTicks_lib()-tick1);
 
-        ret = httpDownload("http://cool.uruz.id/q161pro.zip", METHOD_GET, TMS_DOWN_FILE);
-
-        tick2 = sysGetTicks_lib();
-        MAINLOG_L1("[TMSThread] httpDownload ret=%d, file=%s, size=%d, elapsed=%lld ms",
-                   ret, TMS_DOWN_FILE, GetFileSize_Api(TMS_DOWN_FILE), tick2 - tick1);
+		if (ret > 0) {
+			int zipSize = GetFileSize_Api(TMS_DOWN_FILE);
+			if ((zipSize <= 0) || (zipSize != ret)) {
+				MAINLOG_L1("Q161Demo: download reported success but zip size invalid (ret=%d, size=%d)", ret, zipSize);
+				int ret2 = PlayMP3FileFromDir("/ext/tts5", "unduhan_gagal");
+				MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+				if (ret2 < 0) {
+					MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+					AppPlayTip("Download Failed");
+				}
+				DelFile_Api(TMS_DOWN_FILE);
+				tms_download_flag = 0;
+				continue;
+			}
 			
-        if (ret > 0) {
-            MAINLOG_L1("[TMSThread] Download success, start unzip...");
+			// Prepare for update after reboot, may need to prompt user
+			ret = unzipDownFile(TMS_DOWN_FILE);
+			MAINLOG_L1("Q161Demo: unzipDownFile ret=%d", ret);
+			if (ret != 0) {
+				MAINLOG_L1("Q161Demo: unzip failed, skip checkAppUpdate");
+				tms_download_flag = 0;
+				continue;
+			}
 
-            // Extract file
-            ret = unzipDownFile(TMS_DOWN_FILE);
-            MAINLOG_L1("[TMSThread] unzipDownFile ret=%d", ret);
+			//or check update app when terminal power on
+			ret = checkAppUpdate();
+			// DelFile_Api(TMS_DOWN_FILE);
 
-            // Check update app
-            ret = checkAppUpdate();
-            MAINLOG_L1("[TMSThread] checkAppUpdate ret=%d", ret);
+			if (ret==2) {
+				MAINLOG_L1("without new app to update");
+			}
+		}else{
+			// AppPlayTip("Download fail");
+			int ret2 = PlayMP3FileFromDir("/ext/tts5", "unduhan_gagal");
+			MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+			if (ret2 < 0) {
+				MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+				AppPlayTip("Download Failed");
+			}
+			DelFile_Api(TMS_DOWN_FILE);
+		}
 
-            if (ret == 2) {
-                MAINLOG_L1("[TMSThread] No new app to update");
-            }
-        } else {
-            MAINLOG_L1("[TMSThread] Download failed!");
-            AppPlayTip("Download fail");
-            DelFile_Api(TMS_DOWN_FILE);
-        }
-
-        MAINLOG_L1("[TMSThread] TMS task finished");
-        tms_download_flag = 0;
-    }
+		MAINLOG_L1("[TMSThread] TMS task finished");
+		tms_download_flag = 0;
+	}
 }

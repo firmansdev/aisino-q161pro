@@ -1,5 +1,5 @@
+// Proteksi global agar HTTP tidak disconnect saat MQTT aktif
 int http_connection_active = 0;
-
 /*
  * display.c
  *
@@ -65,6 +65,7 @@ void DynamicNfcMenu();
 void QRpos();
 int WifiConnect();
 void DispMainNobuSetting();
+void DispVersionApp();
 void SyncData();
 void SelectSettingsMenu();
 void listTransaction();
@@ -86,10 +87,280 @@ URL_ENTRY tmsEntry;
 void SetTmsUpdateProgress(int row, const char *data);
 char *preprocessJsonString(char *input);
 int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char* method);
-char g_qr_static[512] = {0};
+char g_qr_static[4096] = {0};
+char g_api_url[256] = {0};
+char g_api_header[128] = {0};
+char g_qr_home_type[16] = {0};
+char g_timezone[16] = {0};
 char g_merchant_id_nobu[128] = {0};
 char g_external_store_id[128] = {0};
 char g_aisino_title[128] = {0};
+
+static char g_dynamic_qr_last[1024] = {0};
+static int g_have_dynamic_qr_last = 0;
+
+static void mainlog_chunked(const char *label, const char *s)
+{
+	if (!label) label = "";
+	if (!s) {
+		MAINLOG_L1("%s(null)", label);
+		return;
+	}
+
+	const size_t chunkSize = 120;
+	size_t len = strlen(s);
+	if (len == 0) {
+		MAINLOG_L1("%s(empty)", label);
+		return;
+	}
+
+	for (size_t off = 0; off < len; off += chunkSize) {
+		char buf[121];
+		size_t n = len - off;
+		if (n > chunkSize) n = chunkSize;
+		memcpy(buf, s + off, n);
+		buf[n] = '\0';
+		MAINLOG_L1("%s[%u/%u]=%s", label, (unsigned)off, (unsigned)len, buf);
+	}
+}
+
+static void setTimeZone(const char *timezone)
+{
+	if (timezone && timezone[0]) {
+		MAINLOG_L1("Setting timezone to '%s'", timezone);
+		int tz = atoi(timezone);   // convert string ke int
+		MAINLOG_L1("Parsed timezone = %d", tz);
+		int test = sysSetTimezone_lib(tz);
+		if (test != 0) {
+			MAINLOG_L1("sysSetTimezone_lib failed with code %d for timezone '%s'", test, timezone);
+		} else {
+			strncpy(g_timezone, timezone, sizeof(g_timezone) - 1);
+			g_timezone[sizeof(g_timezone) - 1] = '\0';
+			MAINLOG_L1("timezone(saved) = %s", g_timezone);
+			saveSSID("/ext/timezone.txt", g_timezone);
+		}
+	}
+}
+
+static char *sanitize_embedded_json_quotes(const char *in)
+{
+	if (!in) return NULL;
+
+	size_t len = strlen(in);
+	char *out = (char *)malloc(len + 1);
+	if (!out) return NULL;
+
+	size_t j = 0;
+	for (size_t i = 0; i < len; ++i) {
+		unsigned char c = (unsigned char)in[i];
+		if (c == 0xDD) {
+			out[j++] = '"';
+			continue;
+		}
+
+		// Also handle UTF-8 encoding of 'Ý' (0xC3 0x9D)
+		if (c == 0xC3 && (i + 1) < len && (unsigned char)in[i + 1] == 0x9D) {
+			out[j++] = '"';
+			++i;
+			continue;
+		}
+
+		out[j++] = in[i];
+	}
+	out[j] = '\0';
+	return out;
+}
+
+static const char *cjson_as_string(const cJSON *item, char *tmp, size_t tmpLen)
+{
+	if (!tmp || tmpLen == 0) return "";
+	tmp[0] = '\0';
+
+	if (!item) return "";
+	if (cJSON_IsString(item) && item->valuestring) return item->valuestring;
+	if (cJSON_IsNumber(item)) {
+		// Most IDs/status fields are integers; print without decimals when possible.
+		long long vi = (long long)item->valueint64;
+		if ((double)vi == item->valuedouble) {
+			snprintf(tmp, tmpLen, "%lld", vi);
+		} else {
+			snprintf(tmp, tmpLen, "%.10g", item->valuedouble);
+		}
+		return tmp;
+	}
+	if (cJSON_IsBool(item)) return cJSON_IsTrue(item) ? "true" : "false";
+	if (cJSON_IsNull(item)) return "null";
+	return "";
+}
+
+static int parse_full_url_to_entry(const char *fullUrl, URL_ENTRY *entry, char *outPath, size_t outPathSize)
+{
+	if (!fullUrl || !*fullUrl || !entry || !outPath || outPathSize == 0) return -1;
+
+	memset(entry, 0, sizeof(*entry));
+	outPath[0] = '\0';
+
+	const char *p = fullUrl;
+	if (strncmp(p, "https://", 8) == 0) {
+		entry->protocol = PROTOCOL_HTTPS;
+		p += 8;
+	} else if (strncmp(p, "http://", 7) == 0) {
+		entry->protocol = PROTOCOL_HTTP;
+		p += 7;
+	} else {
+		entry->protocol = PROTOCOL_HTTP;
+	}
+
+	const char *slash = strchr(p, '/');
+	const char *hostEnd = slash ? slash : (p + strlen(p));
+	if (hostEnd <= p) return -1;
+
+	char hostPort[MAX_DOMAIN_LENGTH] = {0};
+	size_t hostLen = (size_t)(hostEnd - p);
+	if (hostLen >= sizeof(hostPort)) hostLen = sizeof(hostPort) - 1;
+	memcpy(hostPort, p, hostLen);
+	hostPort[hostLen] = '\0';
+
+	char *colon = strchr(hostPort, ':');
+	if (colon) {
+		*colon = '\0';
+		strncpy(entry->domain, hostPort, sizeof(entry->domain) - 1);
+		entry->domain[sizeof(entry->domain) - 1] = '\0';
+		strncpy(entry->port, colon + 1, sizeof(entry->port) - 1);
+		entry->port[sizeof(entry->port) - 1] = '\0';
+	} else {
+		strncpy(entry->domain, hostPort, sizeof(entry->domain) - 1);
+		entry->domain[sizeof(entry->domain) - 1] = '\0';
+		if (entry->protocol == PROTOCOL_HTTPS) strncpy(entry->port, "443", sizeof(entry->port) - 1);
+		else strncpy(entry->port, "80", sizeof(entry->port) - 1);
+		entry->port[sizeof(entry->port) - 1] = '\0';
+	}
+
+	if (slash) {
+		strncpy(outPath, slash, outPathSize - 1);
+		outPath[outPathSize - 1] = '\0';
+	} else {
+		strncpy(outPath, "/", outPathSize - 1);
+		outPath[outPathSize - 1] = '\0';
+	}
+
+	return 0;
+}
+
+static int httpPostJsonToFullUrl(char *outResp, size_t outRespSize, const char *fullUrl, const char *contentType, cJSON *jsonBody)
+{
+	if (!outResp || outRespSize == 0 || !fullUrl || !*fullUrl) return -1;
+	outResp[0] = '\0';
+
+	URL_ENTRY entry;
+	char path[MAX_PATH_LENGTH] = {0};
+	if (parse_full_url_to_entry(fullUrl, &entry, path, sizeof(path)) != 0) {
+		MAINLOG_L1("dynamicHome: parse url gagal: %s", fullUrl);
+		return -1;
+	}
+
+	int connRet = dev_connect(&entry, 10);
+	MAINLOG_L1("dynamicHome: dev_connect ret=%d proto=%d domain=%s port=%s path=%s", connRet, entry.protocol, entry.domain, entry.port, path);
+	if (connRet < 0) {
+		return -1;
+	}
+
+	char *bodyStr = NULL;
+	int bodyLen = 0;
+	if (jsonBody) {
+		bodyStr = cJSON_PrintUnformatted(jsonBody);
+		if (!bodyStr) {
+			MAINLOG_L1("dynamicHome: gagal serialize JSON body");
+			dev_disconnect();
+			return -1;
+		}
+		bodyLen = (int)strlen(bodyStr);
+	}
+
+	const char *ct = (contentType && *contentType) ? contentType : "application/json";
+
+	unsigned char packData[RECEIVE_BUF_SIZE + 1];
+	memset(packData, 0, sizeof(packData));
+
+	int headerLen = snprintf((char *)packData, sizeof(packData),
+						"POST %s HTTP/1.1\r\n"
+						"Host: %s\r\n"
+						"User-Agent: Apache-HttpClient/4.3.5 (java 1.5)\r\n"
+						"Connection: Close\r\n"
+						"Accept: */*\r\n"
+						"Content-Type: %s\r\n"
+						"Content-Length: %d\r\n"
+						"\r\n",
+						path,
+						entry.domain,
+						ct,
+						bodyLen);
+
+	if (headerLen < 0 || headerLen >= (int)sizeof(packData)) {
+		MAINLOG_L1("dynamicHome: header terlalu besar");
+		if (bodyStr) free(bodyStr);
+		dev_disconnect();
+		return -1;
+	}
+
+	if (bodyStr && bodyLen > 0) {
+		if (headerLen + bodyLen >= (int)sizeof(packData)) {
+			MAINLOG_L1("dynamicHome: body terlalu besar");
+			free(bodyStr);
+			dev_disconnect();
+			return -1;
+		}
+		memcpy(packData + headerLen, bodyStr, bodyLen);
+	}
+	if (bodyStr) free(bodyStr);
+
+	int sendLen = headerLen + bodyLen;
+	int sret = dev_send(packData, sendLen);
+	if (sret != 0) {
+		MAINLOG_L1("dynamicHome: dev_send gagal: %d", sret);
+		dev_disconnect();
+		return sret;
+	}
+
+	int recvLen = dev_recv(packData, RECEIVE_BUF_SIZE, 20);
+	if (recvLen <= 0) {
+		MAINLOG_L1("dynamicHome: dev_recv gagal: %d", recvLen);
+		dev_disconnect();
+		return recvLen;
+	}
+	packData[recvLen] = '\0';
+
+	// Log raw response ke MAINLOG saja (sesuai request)
+	MAINLOG_L1("dynamicHome: raw resp len=%d\n%s", recvLen, packData);
+
+	// Coba ekstrak JSON saja kalau ada
+	char *obj_start = strchr((char *)packData, '{');
+	char *arr_start = strchr((char *)packData, '[');
+	char *json_start = NULL;
+	if (obj_start && arr_start) json_start = (arr_start < obj_start) ? arr_start : obj_start;
+	else json_start = obj_start ? obj_start : arr_start;
+
+	if (json_start) {
+		char closing = (*json_start == '[') ? ']' : '}';
+		char *json_end = strrchr(json_start, closing);
+		if (json_end) {
+			size_t json_len = (size_t)(json_end - json_start + 1);
+			if (json_len >= outRespSize) json_len = outRespSize - 1;
+			memcpy(outResp, json_start, json_len);
+			outResp[json_len] = '\0';
+		} else {
+			strncpy(outResp, json_start, outRespSize - 1);
+			outResp[outRespSize - 1] = '\0';
+		}
+	} else {
+		// kalau bukan JSON, simpan raw (dipotong)
+		strncpy(outResp, (char *)packData, outRespSize - 1);
+		outResp[outRespSize - 1] = '\0';
+	}
+
+	dev_disconnect();
+	return 0;
+}
 
 // int getHour(void)   { return 11; }
 // int getMinute(void) { return 10; }
@@ -105,6 +376,7 @@ const char *pszItems[] = {
 	"Setting Wifi",
 	"Sync Data",
 	"Update App",
+	"Version App",
 };
 const int pszItemsCount = sizeof(pszItems) / sizeof(pszItems[0]);
 
@@ -117,7 +389,22 @@ const func_ptr menu_functions_list[] = {
 	WifiConnect,
 	SyncData,
 	downloadUpdate,
+	DispVersionApp,
 };
+
+static void play_pembayaran_diterima_mp3_or_tts(void)
+{
+	int sz = GetFileSize_Api((char *)"/ext/tts5/pembayaran_diterima.mp3");
+	MAINLOG_L1("[TTS-MP3] pembayaran_diterima size=%d", sz);
+	if (sz > 0) {
+		int ret = PlayMP3FileFromDir("/ext/tts5", "pembayaran_diterima");
+		MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret);
+		if (ret == 0)
+			return;
+		MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to PlayTipIfAudible");
+	}
+	PlayTipIfAudible("Pembayaran Diterima");
+}
 
 void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoiceUrl) 
 {
@@ -185,7 +472,9 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
 
             memset(response, 0, sizeof(char) * RECVPACKLEN);
 
-            int httpReturn = httpRequestJSON(&response_length, response, url, "POST", body);
+			http_connection_active = 1;
+			int httpReturn = httpRequestJSON(&response_length, response, url, "POST", body);
+			http_connection_active = 0;
             cJSON_Delete(body);
 
             if (httpReturn != 0) {
@@ -217,6 +506,7 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
 				{
 					char amtWords[256] = {0};
 					const char *amtTok = tempAmount;
+					int spoken = 0;
 					if (amtTok && strlen(amtTok) > 0) {
 						amountToWordsID(amtTok, amtWords);
 					}
@@ -224,7 +514,19 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
 					if (amtWords[0]) {
 						char sentence[384] = {0};
 						snprintf(sentence, sizeof(sentence), "%s rupiah", amtWords);
-						PlayTipIfAudible(sentence);
+						{
+							play_pembayaran_diterima_mp3_or_tts();
+							int ret = AppPlayTipviaMP3FromDir("/ext/tts5", sentence);
+							MAINLOG_L1("[TTS-MP3] AppPlayTipviaMP3FromDir ret=%d", ret);
+							if (ret != 0) {
+								MAINLOG_L1("[TTS-MP3] sentence MP3 failed, fallback to PlayTipIfAudible");
+								PlayTipIfAudible(sentence);
+							}
+						}
+						spoken = 1;
+					}
+					if (!spoken) {
+						play_pembayaran_diterima_mp3_or_tts();
 					}
 				}
 
@@ -265,7 +567,7 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
                 if (qrRet == 0) {
                     ScrCls_Api();  
 					MAINLOG_L1("masuk qrRet");
-					snprintf(successMsg, sizeof(successMsg), "Payment Success ");
+					snprintf(successMsg, sizeof(successMsg), "Pembayaran Diterima");
 					snprintf(amountMsg, sizeof(amountMsg), "Rp. %s", formattedNumber);
 					ScrDisp_Api(LINE1, 0, successMsg, CDISP);
 					ScrDisp_Api(LINE2, 0, amountMsg, CDISP);
@@ -274,6 +576,7 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
 					secscrPrint_lib(0, 0, 0, secDisplay);
                     ScrDisp_Api(LINE4, 0, "E-Receipt", CDISP);        
                     ScrDispImage_Api(QRBMP, 40, 70);         
+					KBFlush_Api(); // drop residual key events before countdown starts
 
                     for (int i = 30; i > 0; i--) {
                         char buf[4];
@@ -287,18 +590,17 @@ void CardNFC(const char *partnerReferenceNo, const int amount, const char *invoi
                         }
                         ScrDisp_Api(LINE3, 0, "          ", CDISP);  // clear
                         ScrDisp_Api(LINE3, 0, buf, CDISP);            // countdown
-						int key = GetKey_Api();
+						int key = WaitAnyKey_Api(1); // keep MQTT/WiFi scheduling healthy
 						if (key == ESC || key == ENTER) {
 							MAINLOG_L1("QR closed early by key: %d", key);
 							break;
 						}
-                        Delay_Api(1000);
                     }
 					secscrCls_lib();
-                    DispMainFace();
+					KBFlush_Api();
                 }
                 cJSON_Delete(responseJSON);
-                break; // selesai setelah tampil QR
+                break; 
             }
 
             if (status != NULL && strcmp(status->valuestring, "OK") == 0) {
@@ -735,13 +1037,43 @@ void DynamicNfcMenu(void)
 //     cJSON_Delete(jsonResp);
 
 //     // ===== Tutup koneksi =====
-//     dev_disconnect();
+//     // dev_disconnect();
 //     return 0;
 // }
 
 
 void DispMainFace(void)
 {
+	ScrCls_Api();
+	scrSetBackLightMode_lib(2, 1000);
+
+	char g_timezone_str[16] = {0};
+
+	// int fileTimeZone = GetFileSize_Api("/ext/timezone.txt");
+
+	// if (fileTimeZone > 0)
+	// {
+	// 	MAINLOG_L1("timezone.txt size = %d, reading content...", fileTimeZone);
+	// 	int ret2 = ReadFile_Api("/ext/timezone.txt", g_timezone_str, 0, &fileTimeZone);
+	// 	g_timezone_str[fileTimeZone] = '\0';
+	
+	// 	MAINLOG_L1("timezone.txt isi = %s, ret = %d", g_timezone_str, ret2);
+	// 	// setTimeZone(g_timezone_str);
+	
+	// }
+
+	int fileLenTZ = GetFileSize_Api("/ext/timezone.txt");
+	MAINLOG_L1("timezone.txt size = %d", fileLenTZ);
+	
+	if (fileLenTZ > 0 && fileLenTZ < sizeof(g_timezone_str)) {
+		int ret5 = ReadFile_Api("/ext/timezone.txt", g_timezone_str, 0,&fileLenTZ);
+		g_timezone_str[fileLenTZ] = '\0';
+	
+		MAINLOG_L1("ReadFile_Api timezone.txt ret=%d len=%d isi=%s", ret5, fileLenTZ, g_timezone_str);
+	
+		setTimeZone(g_timezone_str);
+	}
+
 	if (G_sys_param.sound_level < 0) {
         G_sys_param.sound_level = 0;
         saveParam();
@@ -751,9 +1083,26 @@ void DispMainFace(void)
     }
     int fileLen = GetFileSize_Api("/ext/qr_static.txt");
     if (fileLen > 0) {
-        int ret = ReadFile_Api("/ext/qr_static.txt", g_qr_static, 0, &fileLen);
-        MAINLOG_L1("ReadFile_Api qr_static.txt ret = %d, len = %d, isi = %s", ret, fileLen, g_qr_static);
-        g_qr_static[fileLen] = '\0';
+		int readLen = fileLen;
+		if (readLen >= (int)sizeof(g_qr_static)) readLen = (int)sizeof(g_qr_static) - 1;
+		int ret = ReadFile_Api("/ext/qr_static.txt", g_qr_static, 0, &readLen);
+		g_qr_static[readLen] = '\0';
+		MAINLOG_L1("ReadFile_Api qr_static.txt ret = %d, fileLen = %d, readLen = %d", ret, fileLen, readLen);
+		mainlog_chunked("qr_static.txt isi ", g_qr_static);
+		{
+			cJSON *tmpRoot = cJSON_Parse(g_qr_static);
+			if (tmpRoot) {
+				char *pretty = cJSON_Print(tmpRoot);
+				if (pretty) {
+					mainlog_chunked("qr_static.txt pretty ", pretty);
+					free(pretty);
+				}
+				cJSON_Delete(tmpRoot);
+			}
+		}
+		if (fileLen > readLen) {
+			MAINLOG_L1("qr_static.txt truncated: fileLen=%d buf=%d", fileLen, (int)sizeof(g_qr_static));
+		}
     } else {
         g_qr_static[0] = '\0';
     }
@@ -767,27 +1116,225 @@ void DispMainFace(void)
         g_aisino_title[0] = '\0';
     }
 
+	// const char *mp3Path = "/ext/eng/payment_receivee.mp3";
+    // int sz = GetFileSize_Api((char*)mp3Path);
+    // if (sz <= 0) {
+    //     MAINLOG_L1("[MP3] NOT FOUND or empty: %s (GetFileSize=%d)", mp3Path, sz);
+    // } else {
+    //     MAINLOG_L1("[MP3] FOUND: %s (size=%d bytes)", mp3Path, sz);
+    // }
+	
+	// If MP3 assets are missing but a TTS zip was pushed by POS Download Tool
+	// to /ext/, extract it once to make /ext/tts/*.mp3 available.
+	{
+		const char *zipCandidates[] = {
+			"/ext/tts5_adr.zip",
+			"/ext/TTS5_ADR.ZIP",
+			"/ext/tts5.zip",
+			"/ext/TTS5.ZIP",
+			"/ext/downFile.zip",
+			"/ext/q161pro.zip",
+			"/ext/tms/tts5_adr.zip",
+			"/ext/tms/downFile.zip",
+		};
+		const char *ttsProbeMp3 = "/ext/tts5/dua.mp3";
+		static int lastProbeSz = 0x7fffffff;
+		static int lastZipSz = 0x7fffffff;
+		static int lastZipBadSz = 0x7fffffff;
+		static int listedExtOnce = 0;
+
+		int probeSz = GetFileSize_Api((char*)ttsProbeMp3);
+		if (probeSz <= 0) {
+			const char *foundZip = NULL;
+			int zipSz = 0;
+			for (unsigned int i = 0; i < (sizeof(zipCandidates) / sizeof(zipCandidates[0])); i++) {
+				int sz = GetFileSize_Api((char*)zipCandidates[i]);
+				if (sz > 0) {
+					foundZip = zipCandidates[i];
+					zipSz = sz;
+					break;
+				}
+			}
+			int zipBadSz = GetFileSize_Api((char*)"/ext/tts5_adr.zip.bad");
+			if (probeSz != lastProbeSz || zipSz != lastZipSz || zipBadSz != lastZipBadSz) {
+				MAINLOG_L1("[TTS] probe=%s size=%d; zip=%s size=%d; bad=%s size=%d",
+					ttsProbeMp3, probeSz, foundZip ? foundZip : "(not found)", zipSz, "/ext/tts5_adr.zip.bad", zipBadSz);
+				lastProbeSz = probeSz;
+				lastZipSz = zipSz;
+				lastZipBadSz = zipBadSz;
+			}
+			if (foundZip != NULL && zipSz > 0) {
+				char badPath[96];
+				memset(badPath, 0, sizeof(badPath));
+				sprintf(badPath, "%s.bad", foundZip);
+
+				MAINLOG_L1("[TTS] zip found: %s (size=%d). extracting to /ext/ ...", foundZip, zipSz);
+				int unzipRet = fileunZip_lib((unsigned char*)foundZip, (unsigned char*)"/ext/");
+				MAINLOG_L1("[TTS] fileunZip_lib ret=%d", unzipRet);
+				if (unzipRet == 0) {
+					int delRet = DelFile_Api((unsigned char*)foundZip);
+					MAINLOG_L1("[TTS] DelFile_Api zip ret=%d", delRet);
+				} else {
+					int rnRet = ReNameFile_Api((unsigned char*)foundZip, (unsigned char*)badPath);
+					MAINLOG_L1("[TTS] unzip failed; ReNameFile_Api ret=%d -> %s", rnRet, badPath);
+				}
+			} else {
+				if (!listedExtOnce) {
+					listedExtOnce = 1;
+					MAINLOG_L1("[TTS] zip not found in known paths; listing /ext/ ...");
+					folderFileLog((unsigned char*)"/ext/");
+					MAINLOG_L1("[TTS] listing /ext/tms/ ...");
+					folderFileLog((unsigned char*)"/ext/tms/");
+				}
+			}
+		}
+	}
+
+	
+	const char *p1 = "/ext/tts5/pembayaran_diterima.mp3";
+	const char *p2 = "/ext/tts5/satu.mp3";
+	const char *p3 = "/ext/tts5/dua.mp3";
+	const char *p4 = "/ext/tts5/seratus.mp3";
+	const char *p5 = "/ext/tts5/seribu.mp3";
+	const char *p6 = "/ext/tts5/hubungkan_wifi.mp3";
+	const char *p7 = "/ext/tts5/koneksi_berhasil.mp3";
+
+	MAINLOG_L1("[MP3] size eng=%d", GetFileSize_Api((char*)p1));
+	MAINLOG_L1("[MP3] size en=%d", GetFileSize_Api((char*)p2));
+	MAINLOG_L1("[MP3] size english=%d", GetFileSize_Api((char*)p3));
+	MAINLOG_L1("[MP3] size seratus=%d", GetFileSize_Api((char*)p4));
+	MAINLOG_L1("[MP3] size seribu=%d", GetFileSize_Api((char*)p5));
+	MAINLOG_L1("[MP3] size wifi=%d", GetFileSize_Api((char*)p6));
+	MAINLOG_L1("[MP3] size koneksi berhasil=%d", GetFileSize_Api((char*)p7));
     unsigned char *qrStr;
     const char *title;
 
-    if (g_qr_static[0] == '\0' && g_aisino_title[0] == '\0') {
+	int fileLenType = GetFileSize_Api("/ext/qr_home_type.txt");
+	if (fileLenType > 0 && fileLenType < (int)sizeof(g_qr_home_type)) {
+		int ret = ReadFile_Api("/ext/qr_home_type.txt", g_qr_home_type, 0, &fileLenType);
+		g_qr_home_type[fileLenType] = '\0';
+		MAINLOG_L1("ReadFile_Api qr_home_type.txt ret=%d len=%d isi=%s", ret, fileLenType, g_qr_home_type);
+	} else if (g_qr_home_type[0] == '\0') {
+		strncpy(g_qr_home_type, "static", sizeof(g_qr_home_type) - 1);
+		g_qr_home_type[sizeof(g_qr_home_type) - 1] = '\0';
+	}
+
+	int fileLenApiUrl = GetFileSize_Api("/ext/api_url.txt");
+	if (fileLenApiUrl > 0 && fileLenApiUrl < (int)sizeof(g_api_url)) {
+		int ret = ReadFile_Api("/ext/api_url.txt", g_api_url, 0, &fileLenApiUrl);
+		g_api_url[fileLenApiUrl] = '\0';
+		MAINLOG_L1("ReadFile_Api api_url.txt ret=%d len=%d isi=%s", ret, fileLenApiUrl, g_api_url);
+		mainlog_chunked("api_url.txt isi ", g_api_url);
+	}
+	int fileLenApiHeader = GetFileSize_Api("/ext/api_header.txt");
+	if (fileLenApiHeader > 0 && fileLenApiHeader < (int)sizeof(g_api_header)) {
+		int ret = ReadFile_Api("/ext/api_header.txt", g_api_header, 0, &fileLenApiHeader);
+		g_api_header[fileLenApiHeader] = '\0';
+		MAINLOG_L1("ReadFile_Api api_header.txt ret=%d len=%d isi=%s", ret, fileLenApiHeader, g_api_header);
+	}
+
+	char dynamicJson[RECVPACKLEN] = {0};
+	char extractedDynamicQr[1024] = {0};
+	int haveDynamicQr = g_have_dynamic_qr_last;
+	if (strcmp(g_qr_home_type, "dynamic") == 0 && g_api_url[0] && g_qr_static[0]) {
+		cJSON *body = NULL;
+		{
+			cJSON *qrStaticObj = cJSON_Parse(g_qr_static);
+			if (qrStaticObj && cJSON_IsObject(qrStaticObj)) {
+				body = qrStaticObj; 
+			} else {
+				if (qrStaticObj) cJSON_Delete(qrStaticObj);
+				body = cJSON_CreateObject();
+				cJSON_AddStringToObject(body, "qr_static", g_qr_static);
+			}
+		}
+		http_connection_active = 1;
+		int dret = httpPostJsonToFullUrl(dynamicJson, sizeof(dynamicJson), g_api_url, g_api_header, body);
+		http_connection_active = 0;
+		cJSON_Delete(body);
+		MAINLOG_L1("dynamicHome: http ret=%d", dret);
+
+		if (dret == 0 && dynamicJson[0]) {
+			cJSON *root = cJSON_Parse(dynamicJson);
+			if (root) {
+				const char *keys[] = {"encryptedData", "encrypted_data", "qr", "qr_string", "qr_dynamic", "qris", "qr_data", "data", "result"};
+				for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
+					cJSON *it = cJSON_GetObjectItem(root, keys[i]);
+					if (it && cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
+						strncpy(extractedDynamicQr, it->valuestring, sizeof(extractedDynamicQr) - 1);
+						extractedDynamicQr[sizeof(extractedDynamicQr) - 1] = '\0';
+						break;
+					}
+
+					if (it && cJSON_IsObject(it)) {
+						cJSON *it2 = cJSON_GetObjectItem(it, "encryptedData");
+						if (!it2) it2 = cJSON_GetObjectItem(it, "encrypted_data");
+						if (!it2) it2 = cJSON_GetObjectItem(it, "qr");
+						if (!it2) it2 = cJSON_GetObjectItem(it, "qr_string");
+						if (!it2) it2 = cJSON_GetObjectItem(it, "qris");
+						if (it2 && cJSON_IsString(it2) && it2->valuestring && it2->valuestring[0]) {
+							strncpy(extractedDynamicQr, it2->valuestring, sizeof(extractedDynamicQr) - 1);
+							extractedDynamicQr[sizeof(extractedDynamicQr) - 1] = '\0';
+							break;
+						}
+					}
+				}
+				cJSON_Delete(root);
+
+				if (extractedDynamicQr[0]) {
+					strncpy(g_dynamic_qr_last, extractedDynamicQr, sizeof(g_dynamic_qr_last) - 1);
+					g_dynamic_qr_last[sizeof(g_dynamic_qr_last) - 1] = '\0';
+					g_have_dynamic_qr_last = 1;
+					haveDynamicQr = 1;
+					MAINLOG_L1("dynamicHome: extracted encryptedData len=%d", (int)strlen(g_dynamic_qr_last));
+				} else {
+					MAINLOG_L1("dynamicHome: no encryptedData in response, keep last");
+				}
+			} else {
+				MAINLOG_L1("dynamicHome: JSON parse gagal, keep last");
+			}
+		} else if (dret != 0) {
+			MAINLOG_L1("dynamicHome: http error ret=%d, keep last", dret);
+		} else {
+			MAINLOG_L1("dynamicHome: empty response, keep last");
+		}
+	}
+
+	if (g_qr_static[0] == '\0' && g_aisino_title[0] == '\0') {
         qrStr = "www.uruz.id";
         title = "URUZ TECH";
         int ret = QREncodeString(qrStr, 3, 3, QRBMP, 2.9);
         ScrClsRam_Api();
         ScrDispRam_Api(LINE4, 0, title, CDISP);
         ScrDispImage_Api(QRBMP, 92, 110);
-        ScrDispRam_Api(LINE9, 0, App_Msg.Version, CDISP);
+        // ScrDispRam_Api(LINE9, 0, App_Msg.Version, CDISP);
         ScrBrush_Api();
     } else {
-        qrStr = g_qr_static[0] ? g_qr_static : "www.uruz.id";
+		char qrBuffer[512];
+		const char baseUrl[] = "http://tableqr.uruz.id/tableqr/#/order?params=";
+		// const char baseUrl[] = "http://cool.uruz.id/tableqr/#/order?params=";
+		if (strcmp(g_qr_home_type, "dynamic") == 0 && haveDynamicQr && g_dynamic_qr_last[0]) {
+			snprintf(qrBuffer, sizeof(qrBuffer), "%s%s", baseUrl, g_dynamic_qr_last);
+    		qrStr = qrBuffer;
+
+			MAINLOG_L1("Displaying DYNAMIC home QR: %s", qrStr);
+		} else {
+			qrStr = g_qr_static[0] ? g_qr_static : "www.uruz.id";
+		}
         title = g_aisino_title[0] ? g_aisino_title : "URUZ TECH";
 		double qrSize = (strlen(qrStr) < 20) ? 4.8 : 2.9;
-        int ret = QREncodeString(qrStr, 3, 3, QRBMP, 3.4);
+        int ret = QREncodeString(qrStr, 3, 3, QRBMP, qrSize);
         ScrClsRam_Api();
         ScrDispRam_Api(LINE2, 0, title, CDISP);
-        ScrDispImage_Api(QRBMP, 75, 60);
-        ScrDispRam_Api(11, 0, App_Msg.Version, CDISP);
+		int qrX = 30;
+		int qrY = 60;
+		size_t qrLen = (qrStr != NULL) ? strlen((const char *)qrStr) : 0;
+		if (qrLen <= 320) {
+			qrX = 60;
+			qrY = 60;
+		}
+		ScrDispImage_Api(QRBMP, qrX, qrY);
+        // ScrDispRam_Api(LINE9, 0, App_Msg.Version, CDISP);
         ScrBrush_Api();
 	}
 }
@@ -1105,18 +1652,38 @@ int ShowMenuItem(const char *Title, const char *menu[], u8 ucLines, u8 ucStartKe
 	};
 }
 
+void KeepMainLcdAlive(void)
+{
+    static int counter = 0;
+    counter++;
+	
+    if (counter >= 200) {
+        counter = 0;
+        ScrBrush_Api();  
+    }
+}
+
+// When set, SelectMainMenu() will return so MenuThread can show DispMainFace.
+static volatile int g_exit_to_mainface = 0;
+
+
+
 void MenuThread()
 {
     while (1)
     {
+		g_exit_to_mainface = 0;
         DispMainFace();
-        mqttMainThreadV2();     
-        SelectMainMenu();
-		// int reason = mqttMainThreadV2(); 
-		// MAINLOG_L1("[MenuThread] mqttMainThreadV2 reason=%d", reason);
-        // if (reason == 1) {
-        //     SelectMainMenu();
-        // }
+		
+		int reason = mqttMainThreadV2();
+		MAINLOG_L1("[MenuThread] mqttMainThreadV2 reason=%d", reason);
+		KeepMainLcdAlive();
+		if (reason == 1) {
+			SelectMainMenu();
+		}
+		
+		Delay_Api(100);
+		
     }
 }
 
@@ -1248,6 +1815,7 @@ void SelectMainMenu(void)
 			if (strcmp(pszItems[i], "Setting Wifi") == 0 ||
 				strcmp(pszItems[i], "Sync Data") == 0 ||
 				strcmp(pszItems[i], "Update App") == 0 ||
+				strcmp(pszItems[i], "Version App") == 0 ||
 				strcmp(pszItems[i], "Card") == 0) {
 				strcpy(excluded_menus[excluded_menu_size], pszItems[i]);
 
@@ -1263,6 +1831,7 @@ void SelectMainMenu(void)
 			if (strcmp(item->valuestring, "Setting Wifi") == 0 ||
 				strcmp(item->valuestring, "Sync Data") == 0 ||
 				strcmp(item->valuestring, "Update App") == 0 ||
+				strcmp(item->valuestring, "Version App") == 0 ||
 				strcmp(item->valuestring, "Card") == 0 ||
 				strcmp(item->valuestring, "POS QR") == 0) {
 				continue;
@@ -1370,6 +1939,14 @@ void SelectMainMenu(void)
 			break;
 		}
 
+		// If a flow requested returning to main face (e.g., after invoice), exit menu loop.
+		if (g_exit_to_mainface) {
+			MAINLOG_L1("[MENU] Exit to main face requested");
+			g_exit_to_mainface = 0;
+			return;
+		}
+
+		ScrDispRam_Api(12, 0, App_Msg.Version, CDISP);
 		
 		cJSON_Delete(enabled_menu_array);
 		utarray_free(menu_functions_used);
@@ -1425,7 +2002,7 @@ static void showInvoiceQR(const char *tanggal, const char *amountRaw, const char
     } else {
         strcpy(amtFmt, "0");
     }
-    int qrRet = QREncodeString(invoice, 3, 3, QRBMP, 3.4);
+    int qrRet = QREncodeString(invoice, 3, 3, QRBMP, 3);
     ScrClsRam_Api();
     ScrDisp_Api(LINE1, 0, "Invoice QR", CDISP);
     ScrDisp_Api(LINE2, 0, tanggal ? tanggal : "-", CDISP);
@@ -1433,7 +2010,7 @@ static void showInvoiceQR(const char *tanggal, const char *amountRaw, const char
     snprintf(amtLine, sizeof(amtLine), "Rp. %s", amtFmt);
     ScrDisp_Api(LINE3, 0, amtLine, CDISP);
     if (qrRet == 0) {
-        ScrDispImage_Api(QRBMP, 75, 75);
+        ScrDispImage_Api(QRBMP, 45, 75);
     } else {
         ScrDisp_Api(LINE5, 0, "QR gagal", CDISP);
     }
@@ -1742,6 +2319,12 @@ void testMqtt()
 	ScrClsRam_Api();
 	ScrDisp_Api(LINE1, 0, "Mqtt", CDISP);
 	mQTTMainThread("payment", 0);
+	if (G_sys_param.con == 1) {
+		MAINLOG_L1("[testMqtt] Exit requested (con=1), return to main face");
+		G_sys_param.con = 0;
+		g_exit_to_mainface = 1;
+		return;
+	}
 	ScrBrush_Api();
 }
 
@@ -1757,6 +2340,12 @@ void QRpos()
 	{
 		dev_disconnect();
 		mQTTMainThread("payment-pos", 0);
+		if (G_sys_param.con == 1) {
+			MAINLOG_L1("[QRpos] Exit requested (con=1), return to main face");
+			G_sys_param.con = 0;
+			g_exit_to_mainface = 1;
+			return;
+		}
 	}
 
 	ScrBrush_Api();
@@ -1815,7 +2404,7 @@ void SyncData(void)
 		WaitEnterAndEscKey_Api(12);
 		return;
 	}
-	MAINLOG_L1("response sync data = %s", response);
+	mainlog_chunked("response sync data ", response);
 
 	// Struktur response
 	// {
@@ -1839,16 +2428,56 @@ void SyncData(void)
   //   }
 	// }
 
-	cJSON *responseJSON = cJSON_Parse(response);
-	if (responseJSON == NULL) {
+	cJSON *rootJSON = cJSON_Parse(response);
+	if (rootJSON == NULL) {
 		MAINLOG_L1("Error parsing JSON: %s\n", cJSON_GetErrorPtr());
 		return;
 	}
+
+	// Some backends wrap the actual payload in a string field called "response".
+	// That embedded JSON sometimes uses 0xDD (shown as 'Ý') instead of '"'.
+	cJSON *responseJSON = rootJSON;
+	cJSON *parsedResponseJSON = NULL;
+	{
+		cJSON *embedded = cJSON_GetObjectItem(rootJSON, "response");
+		if (embedded) {
+			if (cJSON_IsString(embedded) && embedded->valuestring) {
+				char *sanitized = sanitize_embedded_json_quotes(embedded->valuestring);
+				if (sanitized) {
+					parsedResponseJSON = cJSON_Parse(sanitized);
+					free(sanitized);
+				}
+				if (parsedResponseJSON) {
+					responseJSON = parsedResponseJSON;
+				} else {
+					MAINLOG_L1("SyncData: failed to parse embedded response JSON: %s", cJSON_GetErrorPtr());
+				}
+			} else if (cJSON_IsObject(embedded)) {
+				// If it's already an object, use it directly.
+				responseJSON = embedded;
+			}
+		}
+	}
+
+	mainlog_chunked("JSON to parse ", response);
+
+	MAINLOG_L1("responseJSON ptr = %p", (void *)responseJSON);
 
 	MAINLOG_L1("Checkpoint 1");
 
 	cJSON *sync_data = cJSON_GetObjectItem(responseJSON, "sync_data");
 	cJSON *sync_menu = cJSON_GetObjectItem(responseJSON, "sync_menu");
+	// cJSON *sync_settings = cJSON_GetObjectItem(responseJSON, "sync_settings");
+	if (!sync_data || !sync_menu) {
+		MAINLOG_L1("SyncData: missing required fields (sync_data=%s, sync_menu=%s)", sync_data ? "ok" : "null", sync_menu ? "ok" : "null");
+		ScrCls_Api();
+		ScrDisp_Api(LINE1, 0, "Sync Gagal", CDISP);
+		ScrDisp_Api(LINE2, 0, "Data Tidak Valid", CDISP);
+		WaitEnterAndEscKey_Api(10);
+		if (parsedResponseJSON) cJSON_Delete(parsedResponseJSON);
+		cJSON_Delete(rootJSON);
+		return;
+	}
 
 	saveSSID("/ext/qr_static.txt", "");
 	g_qr_static[0] = '\0';
@@ -1881,15 +2510,69 @@ void SyncData(void)
 	
 	// sync settings
 	cJSON *sync_settings = cJSON_GetObjectItem(responseJSON, "sync_settings");
+	MAINLOG_L1("sync_settings ptr = %p", (void *)sync_settings);
 	if (sync_settings) {
+		char *sync_settings_dbg = cJSON_PrintUnformatted(sync_settings);
+		if (sync_settings_dbg) {
+			mainlog_chunked("sync_settings json ", sync_settings_dbg);
+			free(sync_settings_dbg);
+		}
+	}
+	
+	if (sync_settings) {
+		MAINLOG_L1("sync_settings = %s", cJSON_Print(sync_settings));
 		cJSON *qr_static = cJSON_GetObjectItem(sync_settings, "qr_static");
+		cJSON *timezone = cJSON_GetObjectItem(sync_settings, "timezone");
 		cJSON *aisino_title = cJSON_GetObjectItem(sync_settings, "aisino_title");
-		if (qr_static && qr_static->valuestring) {
-			strncpy(g_qr_static, qr_static->valuestring, sizeof(g_qr_static)-1);
-			g_qr_static[sizeof(g_qr_static)-1] = '\0';
-			int saveStatic = saveSSID("/ext/qr_static.txt", g_qr_static);
-			MAINLOG_L1("saveStatic = %d", saveStatic);
-			
+		cJSON *api_url = cJSON_GetObjectItem(sync_settings, "api_url");
+		cJSON *api_header = cJSON_GetObjectItem(sync_settings, "api_header");
+		cJSON *qr_home_type = cJSON_GetObjectItem(sync_settings, "qr_home_type");
+
+		if (!qr_static) {
+			MAINLOG_L1("qr_static = null");
+		} else if (cJSON_IsString(qr_static) && qr_static->valuestring) {
+			MAINLOG_L1("qr_static(str) = %s", qr_static->valuestring);
+		} else {
+			char *qr_static_dbg = cJSON_PrintUnformatted(qr_static);
+			if (qr_static_dbg) {
+				mainlog_chunked("qr_static(json) ", qr_static_dbg);
+				free(qr_static_dbg);
+				char *qr_static_pretty = cJSON_Print(qr_static);
+				if (qr_static_pretty) {
+					mainlog_chunked("qr_static(pretty) ", qr_static_pretty);
+					free(qr_static_pretty);
+				}
+			} else {
+				MAINLOG_L1("qr_static = (non-string)");
+			}
+		}
+		MAINLOG_L1("aisino_title = %s", aisino_title ? aisino_title->valuestring : "null");
+		MAINLOG_L1("api_url = %s", api_url ? api_url->valuestring : "null");
+		MAINLOG_L1("api_header = %s", api_header ? api_header->valuestring : "null");
+		MAINLOG_L1("qr_home_type = %s", qr_home_type ? qr_home_type->valuestring : "null");
+		MAINLOG_L1("timezone = %s", timezone ? timezone->valuestring : "null");
+
+		// qr_static can be a string or an object; persist as a compact string either way.
+		if (qr_static) {
+			const char *src = NULL;
+			char *tmp = NULL;
+			if (cJSON_IsString(qr_static) && qr_static->valuestring) {
+				src = qr_static->valuestring;
+			} else {
+				tmp = cJSON_PrintUnformatted(qr_static);
+				src = tmp;
+			}
+			if (src && src[0]) {
+				size_t srcLen = strlen(src);
+				if (srcLen >= sizeof(g_qr_static)) {
+					MAINLOG_L1("SyncData: qr_static too long (%u), truncating to %u", (unsigned)srcLen, (unsigned)(sizeof(g_qr_static) - 1));
+				}
+				strncpy(g_qr_static, src, sizeof(g_qr_static)-1);
+				g_qr_static[sizeof(g_qr_static)-1] = '\0';
+				int saveStatic = saveSSID("/ext/qr_static.txt", g_qr_static);
+				MAINLOG_L1("saveStatic = %d", saveStatic);
+			}
+			if (tmp) free(tmp);
 		}
 		if (aisino_title && aisino_title->valuestring) {
 			strncpy(g_aisino_title, aisino_title->valuestring, sizeof(g_aisino_title)-1);
@@ -1897,6 +2580,53 @@ void SyncData(void)
 			int saveTitle = saveSSID("/ext/aisino_title.txt", g_aisino_title);
 			MAINLOG_L1("saveTitle = %d", saveTitle);
 		}
+
+		if(api_url && api_url->valuestring) {
+			strncpy(g_api_url, api_url->valuestring, sizeof(g_api_url)-1);
+			g_api_url[sizeof(g_api_url)-1] = '\0';
+			MAINLOG_L1("api_url = %s", g_api_url);
+			saveSSID("/ext/api_url.txt", g_api_url);
+		}
+
+		if(api_header && api_header->valuestring) {
+			strncpy(g_api_header, api_header->valuestring, sizeof(g_api_header)-1);
+			g_api_header[sizeof(g_api_header)-1] = '\0';
+			MAINLOG_L1("api_header = %s", g_api_header);
+			saveSSID("/ext/api_header.txt", g_api_header);
+		}
+
+		if (qr_home_type && qr_home_type->valuestring) {
+			strncpy(g_qr_home_type, qr_home_type->valuestring, sizeof(g_qr_home_type) - 1);
+			g_qr_home_type[sizeof(g_qr_home_type) - 1] = '\0';
+			MAINLOG_L1("qr_home_type(saved) = %s", g_qr_home_type);
+			saveSSID("/ext/qr_home_type.txt", g_qr_home_type);
+		}
+
+		if (timezone && timezone->valuestring) {
+			MAINLOG_L1("Timezone from server: '%s'", timezone->valuestring);
+			setTimeZone(timezone->valuestring);
+
+			// // MAINLOG_L1("Setting timezone to '%s'", timezone);
+			// int tz = atoi(timezone->valuestring);   // convert string ke int
+			// MAINLOG_L1("Parsed timezone = %d", tz);
+			// int test = sysSetTimezone_lib(tz);
+			// // int test = sysSetTimezone_lib(28);
+			// if (test != 0) {
+			// 	MAINLOG_L1("sysSetTimezone_lib failed with code %d for timezone '%s'", test, timezone->valuestring);
+			// }
+			// MAINLOG_L1("sysSetTimezone_lib returned %d for timezone '%s'", test, timezone->valuestring);
+			// char domain[] = "time.windows.com";
+			// ret = wifiCtrl_lib(0, domain, strlen(domain), recv, 512);
+			// MAINLOG_L1("wifiCtrl_lib(0) : %d", ret);
+			// ret = wifiCtrl_lib(1, domain, strlen(domain), recv, 512);
+			// MAINLOG_L1("wifiCtrl_lib(1) : %d", ret);
+			// strncpy(g_timezone, tz, sizeof(g_timezone) - 1);
+			// g_timezone[sizeof(g_timezone) - 1] = '\0';
+			// MAINLOG_L1("timezone(saved) = %s", g_timezone);
+			// saveSSID("/ext/timezone.txt", g_timezone);
+		}
+
+
 	}
 
 	MAINLOG_L1("Checkpoint 2");
@@ -1907,13 +2637,22 @@ void SyncData(void)
 	cJSON *merchant_status = cJSON_GetObjectItem(sync_data, "merchant_status");
 
 	MAINLOG_L1("Checkpoint 3");
+	{
+		char aliasTmp[32];
+		char statusTmp[32];
+		const char *aliasStr = cjson_as_string(alias, aliasTmp, sizeof(aliasTmp));
+		const char *nameStr  = cjson_as_string(merchant_name, statusTmp, sizeof(statusTmp));
+		// reuse buffer for status after nameStr is used
+		const char *statusStr = cjson_as_string(merchant_status, statusTmp, sizeof(statusTmp));
 
-	MAINLOG_L1("alias = %s", alias->valuestring);
-	MAINLOG_L1("merchant_name = %s", merchant_name->valuestring);
-	MAINLOG_L1("merchant_status = %s", merchant_status->valuestring);
-	saveSSID("/ext/alias.txt", alias->valuestring);
-	saveSSID("/ext/merchant.txt", merchant_name->valuestring);
-	saveSSID("/ext/status.txt", merchant_status->valuestring);
+		MAINLOG_L1("alias = %s", aliasStr[0] ? aliasStr : "(empty)");
+		MAINLOG_L1("merchant_name = %s", nameStr[0] ? nameStr : "(empty)");
+		MAINLOG_L1("merchant_status = %s", statusStr[0] ? statusStr : "(empty)");
+
+		if (aliasStr[0]) saveSSID("/ext/alias.txt", aliasStr);
+		if (nameStr[0]) saveSSID("/ext/merchant.txt", nameStr);
+		if (statusStr[0]) saveSSID("/ext/status.txt", statusStr);
+	}
 
 	MAINLOG_L1("Checkpoint 4");
 
@@ -1922,10 +2661,10 @@ void SyncData(void)
 	enabled_menu = cJSON_Duplicate(sync_menu, 1);
 
 	if (enabled_menu) {
-    char *menu_str_dbg = cJSON_Print(enabled_menu);
-    MAINLOG_L1("After SyncData, enabled_menu = %s", menu_str_dbg);
-    free(menu_str_dbg);
-}
+		char *menu_str_dbg = cJSON_Print(enabled_menu);
+		MAINLOG_L1("After SyncData, enabled_menu = %s", menu_str_dbg);
+		free(menu_str_dbg);
+	}
 
 	MAINLOG_L1("Checkpoint 5");
 
@@ -1935,7 +2674,8 @@ void SyncData(void)
 
 	MAINLOG_L1("Checkpoint 6");
 
-	cJSON_Delete(responseJSON);
+	if (parsedResponseJSON) cJSON_Delete(parsedResponseJSON);
+	cJSON_Delete(rootJSON);
 	free(sync_menu_str);
 
 	MAINLOG_L1("Checkpoint 7");
@@ -1956,7 +2696,8 @@ int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char *m
 	
 	int      dataLen                    = 0;
 	int      i                          = 0;
-	unsigned char packData[SENDPACKLEN] = {0};
+	static unsigned char sendBuf[SENDPACKLEN];
+	static unsigned char recvBuf[RECVPACKLEN + 1];
 	u8       buf[64]                    = {0};
 	u8       tmp[64]                    = {0};
 	u8       timestamp[16]              = {0};
@@ -1971,10 +2712,10 @@ int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char *m
 	out = cJSON_PrintUnformatted(root);
 	dataLen = strlen(out);
 
-	strcat((char *)packData, method);
-	strcat((char *)packData, " ");
-	strcat((char *)packData, url);
-	strcat((char *)packData, " HTTP/1.1\r\n");
+	strcat((char *)sendBuf, method);
+	strcat((char *)sendBuf, " ");
+	strcat((char *)sendBuf, url);
+	strcat((char *)sendBuf, " HTTP/1.1\r\n");
 
 	/// ========== TimeStamp & Sign
 	memset(timestamp, 0, sizeof(timestamp));
@@ -2010,33 +2751,44 @@ int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char *m
 	memset(tmp, 0, sizeof(tmp));
 	BcdToAsc_Api((char *)tmp, (unsigned char *)buf, 32);
 
-	sprintf((char *)packData + strlen((char *)packData), "Content-Length: %d\r\n", strlen((char *)out));
+	sprintf((char *)sendBuf + strlen((char *)sendBuf), "Content-Length: %d\r\n", strlen((char *)out));
 
-	strcat((char *)packData, "Content-Type: application/json\r\n");
+	strcat((char *)sendBuf, "Content-Type: application/json\r\n");
 
-	sprintf((char *)packData + strlen((char *)packData), "Host: %s\r\n", DOMAIN);
+	sprintf((char *)sendBuf + strlen((char *)sendBuf), "Host: %s\r\n", DOMAIN);
 
-	strcat((char *)packData, "Connection: Keep-Alive\r\n");
+	strcat((char *)sendBuf, "Connection: Keep-Alive\r\n");
 
-	strcat((char *)packData, "User-Agent: Apache-HttpClient/4.3.5 (java 1.5)\r\n");
+	strcat((char *)sendBuf, "User-Agent: Apache-HttpClient/4.3.5 (java 1.5)\r\n");
 
-	strcat((char *)packData, "Accept-Encoding: gzip,deflate\r\n\r\n");
+	strcat((char *)sendBuf, "Accept-Encoding: gzip,deflate\r\n\r\n");
 
-	memcpy(packData + strlen((char *)packData), out, dataLen);
+	memcpy(sendBuf + strlen((char *)sendBuf), out, dataLen);
 
-	*packLen = strlen((char *)packData);
+	*packLen = strlen((char *)sendBuf);
 	free(out);
 	cJSON_Delete(root);
 
 	int ret = 0;
-	MAINLOG_L1("payload = %s", packData);
+	MAINLOG_L1("payload length=%d", *packLen);
+	MAINLOG_L1("payload head=%.*s", 200, sendBuf);
 	MAINLOG_L1("payload length %d = ", *packLen);
-	ret = dev_send(packData, *packLen);
+	ret = dev_send(sendBuf, *packLen);
 	int ret2 = 0;
 	MAINLOG_L1("return code dev_send = %d", ret);
-	ret2 = dev_recv(packData, RECEIVE_BUF_SIZE, 10);
-	MAINLOG_L1("return code dev_recv = %d", ret2);
-	MAINLOG_L1("response = %s", packData);
+	int total = 0;
+	while (total < (int)sizeof(recvBuf) - 1) {
+		int want = RECEIVE_BUF_SIZE;
+		int remain = ((int)sizeof(recvBuf) - 1) - total;
+		if (want > remain) want = remain;
+		ret2 = dev_recv(recvBuf + total, want, 10);
+		if (ret2 <= 0) break;
+		total += ret2;
+		if (ret2 < want) break;
+	}
+	recvBuf[total] = '\0';
+	MAINLOG_L1("return code dev_recv = %d total=%d", ret2, total);
+	mainlog_chunked("response ", (char *)recvBuf);
 
 	if (ret != 0) {
 		MAINLOG_L1("dev_send gagal");
@@ -2044,14 +2796,15 @@ int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char *m
 	}
 
 	// Find the start of the JSON (first occurrence of '{')
-	const char *json_start = strchr(packData, '{');
+	const char *json_start = strchr((char *)recvBuf, '{');
 
 	if (json_start == NULL) {
 		MAINLOG_L1("Error: No JSON found in the response!\n");
 		return -1;
 	}
 
-	strcpy(extracted, json_start);
+	strncpy(extracted, json_start, RECVPACKLEN - 1);
+	extracted[RECVPACKLEN - 1] = '\0';
 	return 0;
 }
 
@@ -2173,25 +2926,42 @@ int httpSyncV2JSON(int *packLen, char *extracted, const char *url, const char *m
 
 // ...existing code...
 int httpRequestJSON(int *packLen,
-    char *extracted,
-    const char *url,
-    const char *method,
-    cJSON *body)
+	char *extracted,
+	const char *url,
+	const char *method,
+	cJSON *body)
 {
-    // Putuskan koneksi lama (jaga-jaga), lalu buka koneksi baru
-    // dev_disconnect();
+	// Proteksi: jika MQTT aktif, jangan disconnect
+	// extern volatile int mqtt_connection_active;
+	// if (!mqtt_connection_active) {
+		// dev_disconnect();
+	// }
 
     memset(&tmsEntry, 0, sizeof(tmsEntry));
     tmsEntry.protocol = PROTOCOL;
     strcpy(tmsEntry.domain, DOMAIN);
     strcpy(tmsEntry.port, PORT);
 
-    int connRet = dev_connect(&tmsEntry, 5);
-    MAINLOG_L1("httpRequestJSON dev_connect ret=%d domain=%s port=%s", connRet, DOMAIN, PORT);
-    if (connRet < 0) {
-        MAINLOG_L1("httpRequestJSON: dev_connect gagal");
-        return -1;
-    }
+	int connRet = dev_connect(&tmsEntry, 5);
+	MAINLOG_L1("httpRequestJSON dev_connect ret=%d proto=%d domain=%s port=%s url=%s",
+			  connRet, tmsEntry.protocol, tmsEntry.domain, tmsEntry.port, url ? url : "(null)");
+	if (connRet < 0) {
+		MAINLOG_L1("httpRequestJSON: dev_connect gagal (akan coba recover koneksi & retry)");
+
+#ifdef __WIFI__
+		// Attempt to recover WiFi connection once, then retry connect.
+		int wret = WifiRecoverConnection();
+		MAINLOG_L1("httpRequestJSON: WifiRecoverConnection ret=%d", wret);
+#endif
+
+		connRet = dev_connect(&tmsEntry, 8);
+		MAINLOG_L1("httpRequestJSON retry dev_connect ret=%d proto=%d domain=%s port=%s",
+				  connRet, tmsEntry.protocol, tmsEntry.domain, tmsEntry.port);
+		if (connRet < 0) {
+			MAINLOG_L1("httpRequestJSON: dev_connect gagal (final)");
+			return -1;
+		}
+	}
 
     char *out = NULL;
     int dataLen = 0;
@@ -2216,7 +2986,7 @@ int httpRequestJSON(int *packLen,
                              "%s %s HTTP/1.1\r\n"
                              "Host: %s\r\n"
                              "User-Agent: Apache-HttpClient/4.3.5 (java 1.5)\r\n"
-                             "Connection: Keep-Alive\r\n"
+							 "Connection: Close\r\n"
                              "\r\n",
                              method, url, DOMAIN);
     } else {
@@ -2224,7 +2994,7 @@ int httpRequestJSON(int *packLen,
                              "%s %s HTTP/1.1\r\n"
                              "Host: %s\r\n"
                              "User-Agent: Apache-HttpClient/4.3.5 (java 1.5)\r\n"
-                             "Connection: Keep-Alive\r\n"
+							 "Connection: Close\r\n"
                              "Accept-Encoding: gzip,deflate\r\n"
                              "Content-Type: application/json\r\n"
                              "Content-Length: %d\r\n"
@@ -2302,7 +3072,14 @@ int httpRequestJSON(int *packLen,
     extracted[json_len] = '\0';
     MAINLOG_L1("httpRequestJSON: Extracted JSON len=%u", (unsigned)json_len);
 
-    // dev_disconnect();
+	// Always close the HTTP socket after a request to avoid leaking sockets and
+	// to reduce interference with long-lived MQTT connection.
+	dev_disconnect();
+
+	// Proteksi: jika MQTT aktif, jangan disconnect
+	// if (!mqtt_connection_active) {
+		// dev_disconnect();
+	// }
     return 0;
 }
 // ...existing code...
@@ -2359,35 +3136,122 @@ void DispMainNobu(void)
 	}
 }
 
+// void DispMainNobuSetting(void)
+// {
+// 	char TempBuf2[1025];
+// 	int Len2 = 0, ret2 = 0, loc2 = 0;
+// 	int fileLen2 = 0;
+// 	int diff2 = 0;
+
+// 	memset(TempBuf2, 0, sizeof(TempBuf2));
+// 	portClose_lib(10);
+// 	portOpen_lib(10, NULL);
+// 	portFlushBuf_lib(10);
+// 	fileLen2 = GetFileSize_Api("/ext/serial.txt");
+// 	MAINLOG_L1("readfile = %d", fileLen2);
+// 	memset(TempBuf2, 0, sizeof(TempBuf2));
+// 	ret2 = ReadFile_Api("/ext/serial.txt", TempBuf2, loc2, &fileLen2);
+// 	MAINLOG_L1("readfile = %d", ret2);
+// 	MAINLOG_L1("readfile = %s", TempBuf2);
+// PWD:
+// 	ScrCls_Api();
+// 	if (ret2 == 0)
+// 	{
+// 		char combinedText[50]; 
+// 		ScrClsRam_Api();
+// 		sprintf(combinedText, "Serial Number : %s", TempBuf2);
+// 		ScrDisp_Api(LINE1, 0, "Serial Number", CDISP);
+// 		ScrDisp_Api(LINE2, 0, TempBuf2, CDISP);
+// 		int ret = QREncodeString(TempBuf2, 3, 3, QRBMP, 2.9);
+// 		ScrDispImage_Api(QRBMP, 92, 110);
+// 		ScrBrush_Api();
+// 		WaitEnterAndEscKey_Api(120);
+// 	}
+// }
+
 void DispMainNobuSetting(void)
 {
-	char TempBuf2[1025];
-	int Len2 = 0, ret2 = 0, loc2 = 0;
-	int fileLen2 = 0;
-	int diff2 = 0;
+    char TempBuf2[1025];
+    int Len2 = 0, ret2 = 0, loc2 = 0;
+    int fileLen2 = 0;
+    int diff2 = 0;
 
-	memset(TempBuf2, 0, sizeof(TempBuf2));
-	portClose_lib(10);
-	portOpen_lib(10, NULL);
-	portFlushBuf_lib(10);
-	fileLen2 = GetFileSize_Api("/ext/serial.txt");
-	MAINLOG_L1("readfile = %d", fileLen2);
-	memset(TempBuf2, 0, sizeof(TempBuf2));
-	ret2 = ReadFile_Api("/ext/serial.txt", TempBuf2, loc2, &fileLen2);
-	MAINLOG_L1("readfile = %d", ret2);
-	MAINLOG_L1("readfile = %s", TempBuf2);
+    memset(TempBuf2, 0, sizeof(TempBuf2));
+    portClose_lib(10);
+    portOpen_lib(10, NULL);
+    portFlushBuf_lib(10);
+
+    fileLen2 = GetFileSize_Api("/ext/serial.txt");
+    MAINLOG_L1("readfile size = %d", fileLen2);
+
+    if (fileLen2 <= 0) {
+        ScrClsRam_Api();
+        ScrDisp_Api(LINE1, 0, "Serial Number", CDISP);
+        ScrDisp_Api(LINE2, 0, "File serial kosong", CDISP);
+        ScrBrush_Api();
+        WaitEnterAndEscKey_Api(12);
+        return;
+    }
+    if (fileLen2 >= (int)sizeof(TempBuf2)) {
+        fileLen2 = (int)sizeof(TempBuf2) - 1;
+    }
+
+    ret2 = ReadFile_Api("/ext/serial.txt", TempBuf2, loc2, &fileLen2);
+    MAINLOG_L1("ReadFile_Api ret=%d len=%d raw='%s'", ret2, fileLen2, TempBuf2);
+
 PWD:
-	ScrCls_Api();
-	if (ret2 == 0)
-	{
-		char combinedText[50]; 
-		ScrClsRam_Api();
-		sprintf(combinedText, "Serial Number : %s", TempBuf2);
-		ScrDisp_Api(LINE1, 0, "Serial Number", CDISP);
-		ScrDisp_Api(LINE2, 0, TempBuf2, CDISP);
-		ScrBrush_Api();
-		WaitEnterAndEscKey_Api(120);
-	}
+    ScrCls_Api();
+    if (ret2 == 0)
+    {
+        TempBuf2[fileLen2] = '\0';
+
+        while (fileLen2 > 0) {
+            char c = TempBuf2[fileLen2 - 1];
+            if (c == '\r' || c == '\n' || c == ' ' || c == '\t') {
+                TempBuf2[fileLen2 - 1] = '\0';
+                fileLen2--;
+            } else {
+                break;
+            }
+        }
+
+        if (TempBuf2[0] == '\0') {
+            ScrClsRam_Api();
+            ScrDisp_Api(LINE1, 0, "Serial Number", CDISP);
+            ScrDisp_Api(LINE2, 0, "Serial kosong", CDISP);
+            ScrBrush_Api();
+            WaitEnterAndEscKey_Api(12);
+            return;
+        }
+
+        char combinedText[80];
+        snprintf(combinedText, sizeof(combinedText), TempBuf2);
+
+        ScrClsRam_Api();
+        ScrDisp_Api(LINE1, 0, "Serial Number", CDISP);
+        ScrDisp_Api(LINE2, 0, TempBuf2, CDISP);
+
+        int qrRet = QREncodeString(combinedText, 3, 3, QRBMP, 5.6);
+        MAINLOG_L1("QREncodeString ret=%d payload='%s'", qrRet, combinedText);
+
+        if (qrRet == 0) {
+            ScrDispImage_Api(QRBMP, 50, 70);
+        } else {
+            ScrDisp_Api(LINE4, 0, "QR gagal dibuat", CDISP);
+        }
+
+        ScrBrush_Api();
+        WaitEnterAndEscKey_Api(120);
+    }
+}
+
+void DispVersionApp(void)
+{
+	ScrClsRam_Api();
+	ScrDisp_Api(LINE1, 0, "Version App", CDISP);
+	ScrDisp_Api(LINE3, 0, App_Msg.Version, CDISP);
+	ScrBrush_Api();
+	WaitEnterAndEscKey_Api(120);
 }
 
 void readFilewifi()
@@ -2401,10 +3265,10 @@ void readFilewifi()
 	portClose_lib(10);
 	portOpen_lib(10, NULL);
 	portFlushBuf_lib(10);
-	fileLen = GetFileSize_Api("/ext/q161pro.txt");
+	fileLen = GetFileSize_Api("/ext/myfile.txt");
 	MAINLOG_L1("readfile = %d", fileLen);
 	memset(TempBuf, 0, sizeof(TempBuf));
-	ret = ReadFile_Api("/ext/q161pro.txt", TempBuf, loc, &fileLen);
+	ret = ReadFile_Api("/ext/myfile.txt", TempBuf, loc, &fileLen);
 	MAINLOG_L1("readfile = %d", ret);
 	MAINLOG_L1("readfile = %s", TempBuf);
 }
@@ -2944,18 +3808,18 @@ void CBCEn()
 
 void writeFile()
 {
-	DelFile_Api("/ext/q161pro.txt");
+	DelFile_Api("/ext/myfile.txt");
 	int ret = 0;
 	unsigned int size = 0;
 	unsigned char buffer[13] = "Hello World!";
-	size = GetFileSize_Api("/ext/q161pro.txt");
+	size = GetFileSize_Api("/ext/myfile.txt");
 	TipAndWaitEx_Api("size=%d", size);
 
-	ret = WriteFile_Api("/ext/q161pro.txt", buffer, size, sizeof(buffer));
+	ret = WriteFile_Api("/ext/myfile.txt", buffer, size, sizeof(buffer));
 	TipAndWaitEx_Api("ret=%d", ret);
 
 	size = 0;
-	size = GetFileSize_Api("/ext/q161pro.txt");
+	size = GetFileSize_Api("/ext/myfile.txt");
 	TipAndWaitEx_Api("size=%d", size);
 }
 
@@ -3382,7 +4246,7 @@ int QRDispTestNobu(unsigned char *qrStr, char *amount, char *param)
 	char partnerRefPos[256]	= {0};
 	char formattedNumber[20];
 	formatRupiah(amount, formattedNumber);
-	ret = QREncodeString(qrStr, 3, 3, QRBMP, 3.4);
+	ret = QREncodeString(qrStr, 3, 3, QRBMP, 2.9);
 	MAINLOG_L1("qr berhasil didapatkan")
 
 	// logMessage('generate qr')
@@ -3427,8 +4291,8 @@ int QRDispTestNobu(unsigned char *qrStr, char *amount, char *param)
 	ScrCls_Api();
 	ScrDisp_Api(LINE2, 0, TempBuf2, CDISP);
 	sprintf(amountnya, "Rp. %s", formattedNumber);
-	ScrDispImage_Api(QRBMP, 55, 60);
-	ScrDisp_Api(12, 0, amountnya, CDISP);
+	ScrDispImage_Api(QRBMP, 45, 65);
+	ScrDisp_Api(LINE10, 0, amountnya, CDISP);
 	// ScrDisp_Api(11, 0, "[1] = Cek Pembayaran", CDISP);
 	
 	MAINLOG_L1("param = %s", param);
@@ -3509,6 +4373,12 @@ int QRDispTestNobu(unsigned char *qrStr, char *amount, char *param)
 		MAINLOG_L1("masuk if static");
 		mQTTMainThread(param, 0);
 		MAINLOG_L1("selesai if static");
+	}
+	if (G_sys_param.con == 1) {
+		MAINLOG_L1("[QRDispTestNobu] Exit requested (con=1), return to main face");
+		G_sys_param.con = 0;
+		g_exit_to_mainface = 1;
+		return 0;
 	}
 	MAINLOG_L1("selesai QRDispTestNobu");
 

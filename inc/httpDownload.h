@@ -4,16 +4,18 @@
 // The following macros can be configured to adapt field requirements
 #define	MAX_DOMAIN_LENGTH	128
 #define	MAX_PATH_LENGTH		128
-#define	CONNECT_TIMEOUT		90
-#define	RECEIVE_TIMEOUT		90
+#define	CONNECT_TIMEOUT		10
+#define	RECEIVE_TIMEOUT		15
+#define	DOWNLOAD_CHUNK_10KB	(6 * 1024)
 
 #ifdef __RECVLARGEBUF__
-#define	RECEIVE_BUF_SIZE 3048
-#define RECEIVE_BUF_SIZE 4096   // 4 KB
-#define RECEIVE_RANGE    4096
+#define	RECEIVE_BUF_SIZE DOWNLOAD_CHUNK_10KB
+#define RECEIVE_RANGE    DOWNLOAD_CHUNK_10KB
+// #define RECEIVE_BUF_SIZE 16384
+// #define RECEIVE_RANGE    16384
 #else
-#define	RECEIVE_BUF_SIZE	3048
-#define	RECEIVE_RANGE		3048	// Content range requested by every HTTP
+#define	RECEIVE_BUF_SIZE	DOWNLOAD_CHUNK_10KB
+#define	RECEIVE_RANGE		DOWNLOAD_CHUNK_10KB	// Content range requested by every HTTP
 #endif
 
 //#define	DEBUG_MSG

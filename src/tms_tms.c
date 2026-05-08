@@ -224,7 +224,13 @@ int TmsUpdate_Api(u8 *appCurrVer)
 				if (strcmp(TMS_UPDATE_TYPE, TMS_CLIENT_UPDATE_TYPE_FW) == 0) {
 					SetTmsUpdateProgress(LINE7, "Find New Version");
 
-					AppPlayTip("Downloading");
+					// AppPlayTip("Downloading");
+					int ret2 = PlayMP3FileFromDir("/ext/tts5", "sedang_mengunduh");
+					MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+					if (ret2 < 0) {
+						MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+						AppPlayTip("Downloading");
+					}
 
 					ret = 0;
 
@@ -292,7 +298,13 @@ int TmsUpdate_Api(u8 *appCurrVer)
 				if (strcmp(TMS_UPDATE_TYPE, TYPE_APP) == 0) {
 					SetTmsUpdateProgress(LINE7, "Find New Version");
 
-					AppPlayTip("Downloading");
+					// AppPlayTip("Downloading");
+					int ret2 = PlayMP3FileFromDir("/ext/tts5", "sedang_mengunduh");
+					MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+					if (ret2 < 0) {
+						MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+						AppPlayTip("Downloading");
+					}
 
 					ret = 0;
 
@@ -359,7 +371,13 @@ int TmsUpdate_Api(u8 *appCurrVer)
 				if (strcmp(TMS_UPDATE_TYPE, TMS_CLIENT_UPDATE_TYPE_DL) == 0) {
 					SetTmsUpdateProgress(LINE7, "Find New Version");
 
-					AppPlayTip("Downloading");
+					// AppPlayTip("Downloading");
+					int ret2 = PlayMP3FileFromDir("/ext/tts5", "sedang_mengunduh");
+					MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+					if (ret2 < 0) {
+						MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+						AppPlayTip("Downloading");
+					}
 
 					ret = 0;
 
@@ -938,7 +956,7 @@ int Tms_RecvPacket(u8 *Packet, int *PacketLen, int WaitTime)
 	while (1) {
 		Tms_StartJumpSec();
 
-		Ret = dev_recv(Packet + tlen, RECEIVE_BUF_SIZE - 1 - tlen, RECEIVE_TIMEOUT);
+		Ret = dev_recv(Packet + tlen, RECVPACKLEN - 1 - tlen, RECEIVE_TIMEOUT);
 		MAINLOG_L1("TMS: dev_recv(): ", Ret);
 
 		Tms_StopJumpSec();
@@ -994,11 +1012,11 @@ int Tms_UrlRecvPacket(u8 *Packet, int *PacketLen, int WaitTime)
 
 		if (hflag == 0) {
 
-			Ret = dev_recv(Packet+tlen, RECEIVE_BUF_SIZE - 1 - tlen, RECEIVE_TIMEOUT);
+			Ret = dev_recv(Packet+tlen, RECVPACKLEN - 1 - tlen, RECEIVE_TIMEOUT);
 			MAINLOG_L1("TMS: dev_recv() = %d", Ret);
 
 		} else {
-			Ret = dev_recv(Packet, RECEIVE_BUF_SIZE - 1 - tlen, RECEIVE_TIMEOUT);
+			Ret = dev_recv(Packet, RECVPACKLEN - 1 - tlen, RECEIVE_TIMEOUT);
 			MAINLOG_L1("TMS: dev_recv() = %d", Ret);
 		}
 		Tms_StopJumpSec();
@@ -1519,17 +1537,36 @@ int TmsUpdate()
 		return ret;
 
 	} else if(ret != 0) {
-		AppPlayTip("Download Failed");
+		// AppPlayTip("Download Failed");
+		int ret2 = PlayMP3FileFromDir("/ext/tts5", "unduhan_gagal");
+		MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+		if (ret2 < 0) {
+			MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+			AppPlayTip("Download Failed");
+		}
 		return ret;
 	}
 	
-	AppPlayTip("Updating");
+	// AppPlayTip("Updating");
+
+	int ret2 = PlayMP3FileFromDir("/ext/tts5", "sedang_memperbarui");
+	MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+	if (ret2 < 0) {
+		MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+		AppPlayTip("Updating");
+	}
 
 	ret = TmsUpdate_Api((u8 *)App_Msg.Version);
 	MAINLOG_L1("TMS: TmsUpdate_Api() = %d", ret);
 
 	if (ret != 0) {
-		AppPlayTip("Update Failed");
+		// AppPlayTip("Update Failed");
+		int ret2 = PlayMP3FileFromDir("/ext/tts5", "pembaruan_gagal");
+		MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+		if (ret2 < 0) {
+			MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+			AppPlayTip("Update Failed");
+		}
 	}
 
 	return ret;
@@ -1589,7 +1626,10 @@ int dev_connect(URL_ENTRY *entry, int timeout)
 
 	s = net_connect(NULL, entry->domain, entry->port, timeout * 1000, entry->protocol, &err);
 
-	if (s == NULL) { return CONNECT_ERROR; }
+	if (s == NULL) {
+		MAINLOG_L1("TMS: dev_connect() gagal net_connect err=%d", err);
+		return CONNECT_ERROR;
+	}
 
 	return 0;
 }

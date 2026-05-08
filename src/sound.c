@@ -5,6 +5,11 @@
  *      Author: vanstone
  */
 #include "../inc/def.h"
+#include "../inc/number_helper.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
 
 #include <coredef.h>
 #include <struct.h>
@@ -22,8 +27,34 @@ void AppPlayTip(char *tip)
 //	PlaySound_Api((unsigned char *)tip, 1, 0);
 }
 
-int PlayMP3File(char *audioFileName){
+static int audio_play_with_retry(const char *filePath)
+{
 	int ret;
+	while (1) {
+		MAINLOG_L1("audioFilePlayPath_lib: calling %s", filePath);
+		ret = audioFilePlayPath_lib((char *)filePath);
+		MAINLOG_L1("audioFilePlayPath_lib:%s ret:%d ", filePath, ret);
+
+		switch (ret) {
+		case 0:
+			return 0;
+		case -1:
+			MAINLOG_L1("Play failed, please check if the file is damaged");
+			return ret;
+		case -2:
+			MAINLOG_L1("File [%s] is not present", filePath);
+			return ret;
+		case -3:
+			MAINLOG_L1("TSS is occupied");
+			// Delay_Api(100);
+			break;
+		default:
+			return ret;
+		}
+	}
+}
+
+int PlayMP3File(char *audioFileName){
 	char filePath[128];
 
 	memset(filePath,0,sizeof(filePath));
@@ -34,34 +65,63 @@ int PlayMP3File(char *audioFileName){
 	strcat( filePath, ".mp3");
 	MAINLOG_L1("MP3 Path is %s",filePath);
 
-	// If muted, skip actually playing the MP3. Return success so callers
-	// don't treat this as an error condition.
 	if (G_sys_param.sound_level == 0) {
 		MAINLOG_L1("[VOL] Muted, skip PlayMP3File: %s", filePath);
 		return 0;
 	}
 
-	while(1){
-		ret = audioFilePlayPath_lib(filePath);
-		MAINLOG_L1("audioFilePlayPath_lib:%s ret:%d ", filePath, ret);
+	return audio_play_with_retry(filePath);
+}
 
-		if (ret==0){
-			break;
-		}
-		else if (ret==-1) {
-			MAINLOG_L1("Play failed, please check if the file is damaged");
-			break;
-		}
-		else if (ret==-2) {
-			MAINLOG_L1("File [%s] is not present", filePath );
-			break;
-		}
-		else if (ret==-3) {
-			MAINLOG_L1("TSS is occupied");
-			Delay_Api(100);
+int PlayMP3FileFromDir(const char *dir, const char *baseName)
+{
+	char filePath[192];
+
+	if (dir == NULL || baseName == NULL || baseName[0] == '\0')
+		return -2;
+
+	memset(filePath, 0, sizeof(filePath));
+	snprintf(filePath, sizeof(filePath), "%s/%s.mp3", dir, baseName);
+	MAINLOG_L1("MP3 Path is %s", filePath);
+
+	if (G_sys_param.sound_level == 0) {
+		MAINLOG_L1("[VOL] Muted, skip PlayMP3FileFromDir: %s", filePath);
+		return 0;
+	}
+
+	return audio_play_with_retry(filePath);
+}
+
+int AppPlayTipviaMP3FromDir(const char *dir, const char *sentence)
+{
+	if (dir == NULL || sentence == NULL) return -1;
+
+	if (G_sys_param.sound_level == 0) {
+		MAINLOG_L1("[VOL] Muted, suppress AppPlayTipviaMP3FromDir");
+		return 0;
+	}
+
+	char buf[384];
+	size_t n = strlen(sentence);
+	if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+	memcpy(buf, sentence, n);
+	buf[n] = '\0';
+
+	for (char *p = buf; *p; ++p) {
+		if (*p >= 'A' && *p <= 'Z') {
+			*p = (char)(*p - 'A' + 'a');
 		}
 	}
-	return ret;
+
+	for (char *tok = strtok(buf, " \t\r\n"); tok != NULL; tok = strtok(NULL, " \t\r\n")) {
+		int ret = PlayMP3FileFromDir(dir, tok);
+		if (ret != 0) {
+			MAINLOG_L1("AppPlayTipviaMP3FromDir: stop at token='%s' ret=%d", tok, ret);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 int PlayMP3Num(char *audioFileName){

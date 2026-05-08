@@ -63,6 +63,231 @@ int WifiespDownloadCrt_lib(int type, unsigned char *pucData, int iLen);
 int CommWifiScanAp_Api(struct WIFI_SCAN_AP *apArray, int maxCount, int rescan);
 #endif
 
+#ifdef __WIFI__
+#define WIFI_PROFILE_FILE "/ext/wifi_profiles.dat"
+#define WIFI_MAX_PROFILES 5
+
+typedef struct {
+	unsigned char ssid[sizeof(wifiId)];
+	unsigned char pwd[sizeof(wifiPwd)];
+} WIFI_PROFILE;
+
+static int loadWifiProfiles(WIFI_PROFILE *profiles, int maxProfiles)
+{
+	unsigned int fileLen = 0;
+	size_t maxBytes;
+	if (profiles == NULL || maxProfiles <= 0)
+		return 0;
+
+	memset(profiles, 0, sizeof(WIFI_PROFILE) * maxProfiles);
+	fileLen = GetFileSize_Api(WIFI_PROFILE_FILE);
+	if ((int)fileLen <= 0)
+		return 0;
+
+	maxBytes = (size_t)maxProfiles * sizeof(WIFI_PROFILE);
+	if (fileLen > (unsigned int)maxBytes)
+		fileLen = (unsigned int)maxBytes;
+
+	if (ReadFile_Api(WIFI_PROFILE_FILE, (unsigned char *)profiles, 0, &fileLen) != 0)
+		return 0;
+
+	return fileLen / (int)sizeof(WIFI_PROFILE);
+}
+
+static void saveWifiProfiles(WIFI_PROFILE *profiles, int count)
+{
+	unsigned int writeLen = 0;
+	if (profiles == NULL)
+		return;
+
+	if (count <= 0) {
+		DelFile_Api(WIFI_PROFILE_FILE);
+		return;
+	}
+
+	DelFile_Api(WIFI_PROFILE_FILE);
+	writeLen = (unsigned int)((size_t)count * sizeof(WIFI_PROFILE));
+	WriteFile_Api(WIFI_PROFILE_FILE, (unsigned char *)profiles, 0, writeLen);
+}
+
+static void rememberWifiCredentialInternal(const unsigned char *ssid, const unsigned char *pwd)
+{
+	WIFI_PROFILE profiles[WIFI_MAX_PROFILES];
+	int count;
+	int existingIdx = -1;
+
+	if (ssid == NULL || pwd == NULL || ssid[0] == '\0')
+		return;
+
+	count = loadWifiProfiles(profiles, WIFI_MAX_PROFILES);
+	for (int i = 0; i < count; ++i) {
+		if (memcmp(profiles[i].ssid, ssid, sizeof(profiles[i].ssid)) == 0) {
+			existingIdx = i;
+			break;
+		}
+	}
+
+	if (existingIdx >= 0) {
+		WIFI_PROFILE keep = profiles[existingIdx];
+		if (existingIdx > 0)
+			memmove(&profiles[1], &profiles[0], existingIdx * sizeof(WIFI_PROFILE));
+		profiles[0] = keep;
+	} else {
+		if (count == WIFI_MAX_PROFILES)
+			count--;
+		if (count > 0)
+			memmove(&profiles[1], &profiles[0], count * sizeof(WIFI_PROFILE));
+		memset(&profiles[0], 0, sizeof(WIFI_PROFILE));
+		count++;
+	}
+
+	strncpy((char *)profiles[0].ssid, (const char *)ssid, sizeof(profiles[0].ssid) - 1);
+	strncpy((char *)profiles[0].pwd, (const char *)pwd, sizeof(profiles[0].pwd) - 1);
+	saveWifiProfiles(profiles, count);
+}
+
+static int importLegacyWifiProfile(WIFI_PROFILE *profile)
+{
+	unsigned int fileLen = 0;
+	unsigned int readLen = 0;
+	unsigned char tmpBuf[sizeof(profile->ssid)];
+	unsigned char tmpPwd[sizeof(profile->pwd)];
+
+	if (profile == NULL)
+		return 0;
+
+	memset(profile, 0, sizeof(WIFI_PROFILE));
+	memset(tmpBuf, 0, sizeof(tmpBuf));
+	memset(tmpPwd, 0, sizeof(tmpPwd));
+
+	fileLen = GetFileSize_Api("/ext/ssid.txt");
+	if ((int)fileLen <= 0)
+		return 0;
+	readLen = fileLen;
+	if (readLen >= sizeof(tmpBuf))
+		readLen = sizeof(tmpBuf) - 1;
+	if (ReadFile_Api("/ext/ssid.txt", tmpBuf, 0, &readLen) != 0)
+		return 0;
+
+	fileLen = GetFileSize_Api("/ext/pass.txt");
+	if ((int)fileLen <= 0)
+		return 0;
+	readLen = fileLen;
+	if (readLen >= sizeof(tmpPwd))
+		readLen = sizeof(tmpPwd) - 1;
+	if (ReadFile_Api("/ext/pass.txt", tmpPwd, 0, &readLen) != 0)
+		return 0;
+
+	strncpy((char *)profile->ssid, (const char *)tmpBuf, sizeof(profile->ssid) - 1);
+	strncpy((char *)profile->pwd, (const char *)tmpPwd, sizeof(profile->pwd) - 1);
+	return 1;
+}
+
+static int autoConnectSavedWifi(void)
+{
+	WIFI_PROFILE profiles[WIFI_MAX_PROFILES];
+	int count = loadWifiProfiles(profiles, WIFI_MAX_PROFILES);
+
+	if (count == 0) {
+		WIFI_PROFILE legacyProfile;
+		if (importLegacyWifiProfile(&legacyProfile) == 1) {
+			rememberWifiCredentialInternal(legacyProfile.ssid, legacyProfile.pwd);
+			count = loadWifiProfiles(profiles, WIFI_MAX_PROFILES);
+		}
+	}
+
+	for (int i = 0; i < count; ++i) {
+		int ret;
+		if (profiles[i].ssid[0] == '\0')
+			continue;
+
+		memset(wifiId, 0, sizeof(wifiId));
+		memset(wifiPwd, 0, sizeof(wifiPwd));
+		strncpy((char *)wifiId, (const char *)profiles[i].ssid, sizeof(wifiId) - 1);
+		strncpy((char *)wifiPwd, (const char *)profiles[i].pwd, sizeof(wifiPwd) - 1);
+
+		ret = wifiAPConnect_lib(wifiId, wifiPwd);
+		MAINLOG_L1("wifi_auto_connect:%s ret:%d", wifiId, ret);
+		if (ret == 0) {
+			saveSSID("/ext/ssid.txt", wifiId);
+			saveSSID("/ext/pass.txt", wifiPwd);
+			if (i != 0)
+				rememberWifiCredentialInternal(wifiId, wifiPwd);
+			return 0;
+		}
+	}
+
+	return -1;
+}
+
+int WifiAutoConnect(void)
+{
+	return autoConnectSavedWifi();
+}
+
+void WifiRememberCredential(const unsigned char *ssid, const unsigned char *pwd)
+{
+	rememberWifiCredentialInternal(ssid, pwd);
+}
+
+static int connectUsingLegacyFiles(void)
+{
+	unsigned int fileLen;
+	unsigned int readLen;
+	unsigned char ssidBuf[sizeof(wifiId)];
+	unsigned char pwdBuf[sizeof(wifiPwd)];
+	int ret;
+
+	if (CheckSSIDwifi() != 1)
+		return -1;
+
+	memset(ssidBuf, 0, sizeof(ssidBuf));
+	fileLen = GetFileSize_Api("/ext/ssid.txt");
+	if ((int)fileLen <= 0)
+		return -1;
+	readLen = fileLen;
+	if (readLen >= sizeof(ssidBuf))
+		readLen = sizeof(ssidBuf) - 1;
+	if (ReadFile_Api("/ext/ssid.txt", ssidBuf, 0, &readLen) != 0)
+		return -1;
+
+	memset(pwdBuf, 0, sizeof(pwdBuf));
+	fileLen = GetFileSize_Api("/ext/pass.txt");
+	if ((int)fileLen <= 0)
+		return -1;
+	readLen = fileLen;
+	if (readLen >= sizeof(pwdBuf))
+		readLen = sizeof(pwdBuf) - 1;
+	if (ReadFile_Api("/ext/pass.txt", pwdBuf, 0, &readLen) != 0)
+		return -1;
+
+	ret = wifiAPConnect_lib(ssidBuf, pwdBuf);
+	MAINLOG_L1("wifi_wifiAPConnect_lib_legacy:%d", ret);
+	if (ret == 0) {
+		saveSSID("/ext/ssid.txt", ssidBuf);
+		saveSSID("/ext/pass.txt", pwdBuf);
+		WifiRememberCredential(ssidBuf, pwdBuf);
+		return 0;
+	}
+
+	return -1;
+}
+
+int WifiRecoverConnection(void)
+{
+	if (wifiGetLinkStatus_lib() == 2)
+		return 0;
+
+	if (WifiAutoConnect() == 0)
+		return 0;
+
+	if (connectUsingLegacyFiles() == 0)
+		return 0;
+
+	return -1;
+}
+#endif
+
 typedef struct {
 	int valid;
 	int socket;
@@ -74,7 +299,8 @@ struct WiFiNetwork {
 };
 
 // FIXME: What if the caller doesn't close the socket?? (already fixed by chatgpt, chatgpt > average chinese developer)
-#define	MAX_SOCKETS		1
+// Need >1 sockets so MQTT and HTTPS API can coexist.
+#define	MAX_SOCKETS		2
 #define CERTI_LEN  4096
 #define WIFI_SECURITY_OPEN 0
 
@@ -142,12 +368,11 @@ void *net_connect(void* attch, const char *host,const char *port, int timerOutMs
 	
 #ifdef __WIFI__
 
-	// Find an empty socket slot
-	if((ssl ==1) || (ssl == 2)){
-		maxSocket = 1;
-	}else{
-		maxSocket = MAX_SOCKETS;
-	}
+	// Find an empty socket slot.
+	// Allow SSL=1 (HTTPS without cert) to use all slots, so it can work alongside MQTT.
+	// Keep SSL=2 (with cert download) constrained to 1 slot to avoid resource conflicts.
+	if (ssl == 2) maxSocket = 1;
+	else maxSocket = MAX_SOCKETS;
 	for (i = 0; i < maxSocket; i++) {
 		if (sockets[i].valid == 0)
 			break;
@@ -162,7 +387,7 @@ void *net_connect(void* attch, const char *host,const char *port, int timerOutMs
 	if(ssl == 0){
 		// >=0 success  , others -failed
 		sock = wifiSocketCreate_lib(0); //0-TCP   1-UDP
-		MAINLOG_L1("wifiSocketCreate_lib:%d", ret);
+		MAINLOG_L1("wifiSocketCreate_lib sock=%d", sock);
 		if(sock < 1) {
 			*errCode = -4;
 			MAINLOG_L1("wifiSocketCreate_lib failed");
@@ -591,6 +816,9 @@ int WifiConnect()
 	MAINLOG_L1("NetModuleOper_Api wifi:%d",ret);
 	ret = wifiOpen_lib();
 	MAINLOG_L1("wifiOpen_lib:%d", ret);
+	if (WifiAutoConnect() == 0) {
+		MAINLOG_L1("WifiConnect auto-connected to remembered network");
+	}
 	// Keep existing connection when opening WiFi settings
 
 
@@ -696,8 +924,14 @@ static int inputPassw(const char *ssid, int security)
 		if (ret == 0) {
 			saveSSID("/ext/ssid.txt", wifiId);
 			saveSSID("/ext/pass.txt", wifiPwd);
+			WifiRememberCredential(wifiId, wifiPwd);
 			MAINLOG_L1("wifi_wifiAPConnect_lib_success:%d", ret);
-			AppPlayTip("Connect Successfully");
+			int ret2 = PlayMP3FileFromDir("/ext/tts5", "koneksi_berhasil");
+			MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret2);
+			if (ret2 < 0) {
+				MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+				AppPlayTip("Connect Successfully");
+			}
 			return 0;
 		}
 

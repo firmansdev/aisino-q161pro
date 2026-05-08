@@ -8,7 +8,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-
 #include <MQTTFreeRTOS.h>
 
 #include "../inc/def.h"
@@ -25,6 +24,20 @@
 #include "../inc/display.h"
 #include "../inc/utils.h"
 #define QRBMP "QRBMP.bmp"
+
+static void play_pembayaran_diterima_mp3_or_tts(void)
+{
+	int sz = GetFileSize_Api((char*)"/ext/tts5/pembayaran_diterima.mp3");
+	MAINLOG_L1("[TTS-MP3] pembayaran_diterima size=%d", sz);
+	if (sz > 0) {
+		int ret = PlayMP3FileFromDir("/ext/tts5", "pembayaran_diterima");
+		MAINLOG_L1("[TTS-MP3] PlayMP3FileFromDir ret=%d", ret);
+		if (ret == 0) return;
+		MAINLOG_L1("[TTS-MP3] MP3 play failed, fallback to AppPlayTip");
+	}
+	AppPlayTip("Pembayaran Diterima");
+}
+
 int mqttTopicRouter(MessageData *md);
 int getHour(void)   { return 11; }
 int getMinute(void) { return 10; }
@@ -36,8 +49,20 @@ Network g_network;
 // extern MQTTClient g_mqttClient;  // MQTT global
 // extern Network g_network;
 volatile int mqtt_connection_active = 0;
-
+// Proteksi global agar HTTP tidak disconnect saat MQTT aktif
 extern int http_connection_active;
+
+// Defer CardNFC execution out of MQTT callback.
+// We queue the request and ask mqttMainThreadV2() to exit, then run CardNFC
+// in the same thread after MQTT disconnects (prevents UI/key conflicts).
+static volatile int g_nfc_req_pending = 0;
+static char g_nfc_partner_ref[128] = {0};
+static int g_nfc_amount = 0;
+static char g_nfc_invoice_url[512] = {0};
+
+// Used to suppress duplicate "Pembayaran Diterima" tips from other MQTT handlers
+// while CardNFC flow is active.
+static volatile int g_cardnfc_active = 0;
 
 void safe_mqtt_cleanup(MQTTClient *client, Network *net) {
     if (client) MQTTDisconnect(client);
@@ -145,7 +170,15 @@ void splitStringOK(unsigned char *extracted, int *condition)
     MAINLOG_L1("Status: %s, ID: %s, Amount: %s, URL: %s", status, id, amount, final_url);
 
     if (strcmp(status, "OK") == 0) {
-        AppPlayTip("Payment Success");
+        // AppPlayTip("Payment Success");
+		if (!g_cardnfc_active) {
+			// Old behavior (TTS):
+			// AppPlayTip("Pembayaran Diterima");
+			// New behavior (MP3 from /ext/tts/ with fallback):
+			play_pembayaran_diterima_mp3_or_tts();
+		} else {
+			MAINLOG_L1("[MQTT] Suppress tip during CardNFC");
+		}
 
         ScrCls_Api();
         ScrBrush_Api();
@@ -323,12 +356,21 @@ static void onTopicMessageArrivedPOS(MessageData *md)
 	if (strcmp((char *)buf, "OK") == 0)
 	{
 		ScrBrush_Api();
-		AppPlayTip("Payment Success");
+		// AppPlayTip("Payment Success");
+		if (!g_cardnfc_active) {
+			// Old behavior:
+			// AppPlayTip("Pembayaran Diterima");
+			// New behavior:
+			play_pembayaran_diterima_mp3_or_tts();
+		} else {
+			MAINLOG_L1("[MQTT] Suppress tip during CardNFC");
+		}
 		ScrCls_Api();
 		ScrDisp_Api(LINE5, 0, "Pembayaran Berhasil", CDISP);
 		WaitEnterAndEscKey_Api(5);
 		ScrBrush_Api();
-		QRpos("POS2");
+		// After success, exit MQTT loop and return to main face.
+		G_sys_param.con = 1;
 	}
 	else
 	{
@@ -360,7 +402,15 @@ static void onTopicMessageArrivedStatic(MessageData *md)
 
 	if (strcmp((char *)buf, "OK") == 0)
 	{
-		AppPlayTip("Payment Success");
+		// AppPlayTip("Payment Success");
+		if (!g_cardnfc_active) {
+			// Old behavior:
+			// AppPlayTip("Pembayaran Diterima");
+			// New behavior:
+			play_pembayaran_diterima_mp3_or_tts();
+		} else {
+			MAINLOG_L1("[MQTT] Suppress tip during CardNFC");
+		}
 	}
 }
 
@@ -415,10 +465,25 @@ void splitStringPOS(unsigned char *extracted)
 					amountToWordsID(amtTok, amtWords);
 				}
 				
-				if (amtWords[0]) {
-					char sentence[384] = {0};
-					snprintf(sentence, sizeof(sentence), "%s rupiah", amtWords);
-					AppPlayTip(sentence);
+				if (!g_cardnfc_active) {
+					if (amtWords[0]) {
+						char sentence[384] = {0};
+						snprintf(sentence, sizeof(sentence), "%s rupiah", amtWords);
+						// AppPlayTip("Pembayaran Diterima");
+						// AppPlayTip(sentence);
+						play_pembayaran_diterima_mp3_or_tts();
+						int aRet = AppPlayTipviaMP3FromDir("/ext/tts5", sentence);
+						MAINLOG_L1("[TTS-MP3] splitStringPOS: AppPlayTipviaMP3FromDir ret=%d", aRet);
+						if (aRet != 0) {
+							MAINLOG_L1("[TTS-MP3] splitStringPOS: nominal MP3 failed, fallback to TTS sentence");
+							AppPlayTip(sentence);
+						}
+					} else {
+						// AppPlayTip("Pembayaran Diterima");
+						play_pembayaran_diterima_mp3_or_tts();
+					}
+				} else {
+					MAINLOG_L1("[MQTT] Suppress tip during CardNFC");
 				}
 			}
 
@@ -451,11 +516,11 @@ void splitStringPOS(unsigned char *extracted)
 				char successMsg[64];
 				char amountMsg[64];
 				char secDisplay[40];
-			    int ret = QREncodeString(urlInvoice, 3, 3, QRBMP, 3.4);
+			    int ret = QREncodeString(urlInvoice, 3, 3, QRBMP, 3);
 					if (ret == 0) {
 						ScrCls_Api();  
 						MAINLOG_L1("Formatted number: %s", formattedNumber);
-						snprintf(successMsg, sizeof(successMsg), "Payment Success ");
+						snprintf(successMsg, sizeof(successMsg), "Pembayaran Diterima");
 						snprintf(amountMsg, sizeof(amountMsg), "Rp. %s", formattedNumber);
    						 ScrDisp_Api(LINE1, 0, successMsg, CDISP);
 						 ScrDisp_Api(LINE2, 0, amountMsg, CDISP);
@@ -465,8 +530,8 @@ void splitStringPOS(unsigned char *extracted)
    						 secscrPrint_lib(0, 0, 0, secDisplay);
 
 						ScrDisp_Api(LINE4, 0, "E-Receipt", CDISP);        // show title
-						ScrDispImage_Api(QRBMP, 80, 95); 
-						KBFlush_Api();        
+						ScrDispImage_Api(QRBMP, 40, 70);         
+						KBFlush_Api(); // drop residual key events before countdown starts
 						for (int i = 30; i > 0; i--) {
 								char buf[4];  // to hold "30" + '\0'
 								if (i >= 100) {
@@ -484,16 +549,16 @@ void splitStringPOS(unsigned char *extracted)
 								}
 								ScrDisp_Api(LINE3, 0, "          ", CDISP);        
 								ScrDisp_Api(LINE3, 0, buf, CDISP);                
-								// int key = GetKey_Api();
-								int key = WaitAnyKey_Api(1); 
+								int key = WaitAnyKey_Api(1); // allow exit while keeping a real 1s cadence
 								if (key == ESC || key == ENTER) {
 									MAINLOG_L1("QR closed early by key: %d", key);
 									break;
 								}
-								// Delay_Api(1000);                                 
 						}
+						KBFlush_Api();
 						secscrCls_lib();
-						DispMainFace();
+						G_sys_param.con = 1;
+						return;
 					} 
 					else {
 						MAINLOG_L1("RET BUKAN 0 FIX SOMETHING BAD HAPPENED");
@@ -504,7 +569,8 @@ void splitStringPOS(unsigned char *extracted)
 					// QRpos("POS2");
 			} else {
 				ScrCls_Api();
-				ScrDisp_Api(LINE2, 0, "Payment Success", CDISP);
+				// ScrDisp_Api(LINE2, 0, "Payment Success", CDISP);
+				ScrDisp_Api(LINE2, 0, "Pembayaran Diterima", CDISP);
 			}
 		}
 		else
@@ -633,6 +699,7 @@ int mQTTMainThread(char *param, int *singleRun)
 	MAINLOG_L1("merchant_id_nobu: %s", merchant_id_nobu);
 	MAINLOG_L1("external_store_id: %s", external_store_id);
 
+	// Prevent double start: keep existing connection alive
 	if (mqtt_connection_active) {
 		MAINLOG_L1("[MQTT] Session already active, skip mQTTMainThread");
 		return 0;
@@ -652,7 +719,7 @@ int mQTTMainThread(char *param, int *singleRun)
 	MAINLOG_L1("MQTT Param function mQTTMainThread = %s", param);
 	if (ret4 == 3)
 	{
-		mqtt_connection_active = 0;
+		mqtt_connection_active = 0; // abort, serial number missing
 		dev_disconnect();
 		ScrCls_Api();
 		ScrDisp_Api(LINE1, 0, "Tidak Ada Serial Number Harap ", CDISP);
@@ -738,7 +805,6 @@ int mQTTMainThread(char *param, int *singleRun)
 		n.mqttclose(n.netContext);
 		mqtt_connection_active = 0;
 		dev_disconnect();
-		dev_disconnect();
 		ScrCls_Api();
 		ScrDisp_Api(LINE1, 0, "Tidak Ada Koneksi", CDISP);
 		ScrDisp_Api(LINE2, 0, "Internet", CDISP);
@@ -822,7 +888,6 @@ int mQTTMainThread(char *param, int *singleRun)
 		mqtt_connection_active = 0;
 		return;
 	}
-
 
 	MAINLOG_L1("MQTT Connected");
 	int limit = 90;
@@ -910,7 +975,7 @@ int mqttMainThreadV2()
 	int ret, err;
 	MQTTClient client;
 	char string[200] = "";
-	// int exitReason = 0;
+	int exitReason = 0;
 	MQTTPacket_connectData data = MQTTPacket_connectData_initializer;
 	char TempBuf2[1025];
 	int Len2 = 0, ret4 = 0, loc2 = 0;
@@ -1044,13 +1109,14 @@ int mqttMainThreadV2()
 				
 				ScrCls_Api();
 				MAINLOG_L1("Call mqttclose");
-				// exitReason = 1;
+				exitReason = 1; // user requested to exit MQTT loop
 				break;
 			}
 			ret = MQTTYield(&client, 1000); // set heartbeat time
 			if (ret < 0)
 			{
 				MAINLOG_L1("MQTTYield : Koneksi Terputus");
+				exitReason = 0;
 				// ScrCls_Api();
 				// ScrDisp_Api(LINE1, 0, "Koneksi Terputus", CDISP);
 				// WaitEnterAndEscKey_Api(12);
@@ -1062,6 +1128,7 @@ int mqttMainThreadV2()
 		{
 			MAINLOG_L1("Checkpoint 3");
 			ScrCls_Api();
+			exitReason = 0; // internal request (e.g., NFC/POS flow) to leave MQTT loop
 			break;
 		}
 	}
@@ -1071,7 +1138,16 @@ int mqttMainThreadV2()
 	MQTTDisconnect(&client);
 	network.mqttclose(network.netContext);
 	MAINLOG_L1("Call mqttclose");
-	return 0;
+
+	// If an NFC request was queued, handle it now (after MQTT is closed).
+	if (g_nfc_req_pending) {
+		MAINLOG_L1("[NFC] Running CardNFC from mqttMainThreadV2");
+		KBFlush_Api();
+		CardNFC(g_nfc_partner_ref, g_nfc_amount, g_nfc_invoice_url);
+		g_nfc_req_pending = 0;
+		g_cardnfc_active = 0;
+	}
+	return exitReason;
 }
 
 // extract third segment of given topic
@@ -1160,44 +1236,6 @@ int extract_third_segment_len(const char *topic, int topic_len, char *third_segm
     return 0;
 }
 
-static void trim_topic_segment(char *segment)
-{
-	if (!segment)
-	{
-		return;
-	}
-
-	size_t len = strlen(segment);
-	while (len > 0)
-	{
-		unsigned char ch = (unsigned char)segment[len - 1];
-		if (ch <= ' ')
-		{
-			segment[--len] = '\0';
-		}
-		else
-		{
-			break;
-		}
-	}
-
-	size_t start = 0;
-	while (segment[start] != '\0')
-	{
-		unsigned char ch = (unsigned char)segment[start];
-		if (ch > ' ')
-		{
-			break;
-		}
-		start++;
-	}
-
-	if (start > 0)
-	{
-		memmove(segment, segment + start, len - start + 1);
-	}
-}
-
 void onTopicMessageArrivedNFC(MessageData *md) {
 	// network.mqttclose(network.netContext);
 	// Jangan tutup socket di dalam callback agar MQTT tetap bisa listen
@@ -1274,8 +1312,24 @@ void onTopicMessageArrivedNFC(MessageData *md) {
 	}
 	MAINLOG_L1("invoiceUrl = %s", invoiceUrl->valuestring);
 
-	// Teruskan ke proses NFC tanpa memutus koneksi MQTT
-	CardNFC(partnerReferenceNo->valuestring, amountValue, invoiceUrl->valuestring);
+	// Queue request; do NOT run CardNFC here.
+	if (g_nfc_req_pending) {
+		MAINLOG_L1("[NFC] Request pending, ignore new one");
+		cJSON_Delete(mqttBody);
+		return;
+	}
+
+	strncpy(g_nfc_partner_ref, partnerReferenceNo->valuestring, sizeof(g_nfc_partner_ref) - 1);
+	g_nfc_partner_ref[sizeof(g_nfc_partner_ref) - 1] = '\0';
+	strncpy(g_nfc_invoice_url, invoiceUrl->valuestring, sizeof(g_nfc_invoice_url) - 1);
+	g_nfc_invoice_url[sizeof(g_nfc_invoice_url) - 1] = '\0';
+	g_nfc_amount = amountValue;
+	g_nfc_req_pending = 1;
+	g_cardnfc_active = 1;
+
+	// Ask main loop to exit gracefully so we can run CardNFC in the same thread.
+	G_sys_param.con = 1;
+	MAINLOG_L1("[NFC] Request queued, exiting MQTT loop");
 
 	cJSON_Delete(mqttBody);
 }

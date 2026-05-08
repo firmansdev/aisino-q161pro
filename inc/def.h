@@ -42,6 +42,9 @@ unsigned char DEVICE_TYPE[26];
 #ifdef __WIFI__
 EXTERN unsigned char wifiId[32];
 EXTERN unsigned char wifiPwd[32];
+EXTERN int WifiAutoConnect(void);
+EXTERN void WifiRememberCredential(const unsigned char *ssid, const unsigned char *pwd);
+EXTERN int WifiRecoverConnection(void);
 #endif
 
 EXTERN int fileFilter;
@@ -156,6 +159,7 @@ void logMessage(const char *message);
 
 //file
 void folderFileDisplay(unsigned char *filePath);
+void folderFileLog(unsigned char *filePath);
 int unzipDownFile(unsigned char *fileName);
 
 // mqtt
@@ -168,6 +172,11 @@ void splitStringPOS(unsigned char *extracted);
 // sound
 void AppPlayTip(char *tip);
 int PlayMP3File(char *audioFileName);
+
+// New helpers: play mp3 assets by word from a specific directory (e.g. /ext/tts)
+int PlayMP3FileFromDir(const char *dir, const char *baseName);
+int AppPlayTipviaMP3FromDir(const char *dir, const char *sentence);
+int PlayAmountRupiahViaMP3(const char *dir, const char *amountStr);
 
 // monitor
 void MonitorThread(void);
